@@ -172,13 +172,17 @@ def test_train_step_matches_plain_without_dropout(ct):
     assert_grads_close(fused.gradients(), plain.gradients(), 2e-2)
 
 
-def test_train_step_dropout_gradients_match_finite_differences(ct):
+@pytest.mark.parametrize("cutlass_ffn", [True, False])
+def test_train_step_dropout_gradients_match_finite_differences(ct, cutlass_ffn):
     """Dropout on: the gradient must be the derivative of the step's own
     loss under the same masks (the forward mask is a hash of the seed, the
-    backward reads it back from a != 0)."""
+    backward reads it back from a != 0). fp16 (CUTLASS needs it): the loss
+    carries ~1e-3 of rounding noise, so measure along the gradient itself,
+    where the derivative is |g|, not along a random direction (~|g|/sqrt(n),
+    lost in the noise). The plain fp16 step is the control."""
     from tests.test_cuda_train_step import batch, build, small_config
     cfg = small_config(d_ff=96, dropout=0.2)
-    _, step = build(cfg, precision="fp16", cutlass_ffn=True,
+    _, step = build(cfg, precision="fp16", cutlass_ffn=cutlass_ffn,
                     init_scale=1.0)
 
     def loss_at(flat):
@@ -192,13 +196,23 @@ def test_train_step_dropout_gradients_match_finite_differences(ct):
     loss_at(p0)
     g = step.grad.numpy() / float(step.scalars[0:1].numpy()[0])
     assert np.isfinite(g).all() and np.abs(g).max() > 0
-    rng = np.random.default_rng(1)
-    for _ in range(3):
-        v = rng.standard_normal(p0.shape).astype(np.float32)
-        v /= np.linalg.norm(v)
-        eps = 5e-2
+    gnorm = float(np.linalg.norm(g))
+    v = g / gnorm
+    for eps in (2e-2, 5e-2):
         fd = (loss_at(p0 + eps * v) - loss_at(p0 - eps * v)) / (2 * eps)
-        assert fd == pytest.approx(float(g @ v), rel=1e-1, abs=2e-3)
+        assert fd == pytest.approx(gnorm, rel=1e-1), (eps, fd, gnorm)
+    # Only the FFN weights: the CUTLASS path's own gradients.
+    ffn = np.zeros_like(g)
+    for name in step.names:
+        if ".ffn.up." in name:
+            o = step.offsets[name]
+            n = int(np.prod(step.shapes[name]))
+            ffn[o:o + n] = g[o:o + n]
+    fnorm = float(np.linalg.norm(ffn))
+    assert fnorm > 0
+    fd = (loss_at(p0 + 5e-2 * ffn / fnorm)
+          - loss_at(p0 - 5e-2 * ffn / fnorm)) / 1e-1
+    assert fd == pytest.approx(fnorm, rel=1.5e-1), (fd, fnorm)
 
 
 def test_train_step_with_graphs_matches_eager(ct):
