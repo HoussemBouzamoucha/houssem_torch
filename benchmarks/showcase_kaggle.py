@@ -383,9 +383,8 @@ class TorchEngine:
 def run(engine_cls, name, cfg, init_state):
     t0 = time.perf_counter()
     eng = engine_cls(cfg, init_state)
-    tr = eng.translator()
     eng.sync()
-    eval_time = 0.0
+    eval_time, tr, mem_gb = 0.0, None, None
     curve, log = [(0, time.perf_counter() - t0, 0.0)], []
     for i, (L, idx) in enumerate(PLAN, start=1):
         eng.train(to_batch([train_ids[j] for j in idx], L, L),
@@ -395,6 +394,11 @@ def run(engine_cls, name, cfg, init_state):
             te = time.perf_counter()
             el = te - t0 - eval_time          # wall time incl. setup / compile
             log.append((i, el))
+            if tr is None:
+                # Training memory only: measured before the decoder (which
+                # is evaluation, and outside torch's allocator for torch).
+                mem_gb = eng.memory_gb()
+                tr = eng.translator()
             b = eng.bleu(tr)
             curve.append((i, el, b))
             eval_time += time.perf_counter() - te
@@ -411,7 +415,7 @@ def run(engine_cls, name, cfg, init_state):
                wall_s=wall, first_eval_s=e0,
                steady_ms=(e1 - e0) / max(i1 - i0, 1) * 1e3, curve=curve,
                bleu_greedy=curve[-1][2], bleu_beam=beam_bleu, beam_s=beam_s,
-               loss=eng.loss(), mem_gb=eng.memory_gb())
+               loss=eng.loss(), mem_gb=mem_gb)
     del tr, eng
     free_gpu()
     print(f"== d{cfg.d_model} {name}: {wall:.0f} s wall (incl. setup), "
@@ -459,7 +463,7 @@ lines = [f"# Time to BLEU: houssem_torch vs torch.compile ({gpu_name})", "",
          f"{len(test_src)} test sentences, both engines decoded by the same "
          f"houssem_torch GPU decoder.", "",
          "| d_model | params | engine | wall s | steady ms/step | greedy BLEU | "
-         f"beam{BEAM} BLEU | memory GB |",
+         f"beam{BEAM} BLEU | training memory GB |",
          "|---:|---:|---|---:|---:|---:|---:|---:|"]
 for r in results:
     lines.append(f"| {r['d_model']} | {r['params'] / 1e6:.1f}M | {r['engine']} | "
@@ -501,7 +505,11 @@ for ax, d in zip(axes[0], D_MODELS):
     ax.legend(fontsize=8)
 fig.tight_layout()
 fig.savefig(f"{out}/showcase.png", dpi=120)
-plt.show()
+try:
+    from IPython.display import display as _show
+    _show(fig)
+except Exception:  # noqa: BLE001  (not in a notebook)
+    pass
 
 import shutil
 
