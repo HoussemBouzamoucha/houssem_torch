@@ -1209,6 +1209,44 @@
     }
    },
    "notes": "LR factor 1 vs 2 at x4: no difference (keep 1.0). x8 best only through 2x tokens; at equal compute (x8 step 5000) val 3.332/BLEU 25.72 vs x4 3.318/26.62. Not converged at 10k steps. Beam4 +0.6-0.8 BLEU. Write-up: 2026-11-28_kaggle_t4_opus100_quality.md"
+  },
+  {
+   "date": "2026-11-29",
+   "commit": "21ff20e",
+   "branch": "gpu/cuda-graphs",
+   "script": "benchmarks/graph_bench.py",
+   "kind": "CUDA Graphs vs eager launches, houssem_torch only",
+   "precision": "fp16",
+   "steps": "5 rounds x 20",
+   "ms_per_step": {
+    "8x16x16": {
+     "eager": 15.97,
+     "graph": 14.65,
+     "speedup": 1.09
+    },
+    "32x32x32": {
+     "eager": 27.24,
+     "graph": 27.34,
+     "speedup": 0.996
+    },
+    "64x32x32": {
+     "eager": 43.83,
+     "graph": 44.02,
+     "speedup": 0.996
+    },
+    "64x64x64": {
+     "eager": 80.93,
+     "graph": 81.93,
+     "speedup": 0.988
+    },
+    "128x64x64": {
+     "eager": 155.04,
+     "graph": 161.89,
+     "speedup": 0.958
+    }
+   },
+   "tests": "63/63 GPU tests passed",
+   "notes": "GPU-bound at all training shapes: graphs 0.96-1.00x from 32x32x32 up, 1.09x only at 8x16x16. Kept off by default (HT_CUDA_GRAPH=1). Launch overhead does not limit training; MPK not worth it for training."
   }
  ]
 }

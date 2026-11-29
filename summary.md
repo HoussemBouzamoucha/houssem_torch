@@ -75,7 +75,29 @@ sentences with our own GPU decoder (KV-cache greedy and beam search):
 
 Write-up: `benchmarks/t4/2026-11-28_kaggle_t4_opus100_quality.md`.
 
-**Next:** CUDA Graphs for the TrainStep.
+## CUDA Graphs (branch `gpu/cuda-graphs`, Kaggle T4 run 2026-11-29)
+
+`TrainStep(cuda_graphs=True)` / `HT_CUDA_GRAPH=1` records the forward +
+backward (fresh and accumulating) and the update as CUDA graphs and replays
+them. Dropout seeds, 1/tokens and the lr are read from device memory. In
+graph mode cuBLAS is called through ctypes on our own handle, because
+CuPy's bindings refuse to run during capture. 63/63 GPU tests pass, and
+losses match eager runs.
+
+| B x S x T | eager ms | graph ms | speedup |
+|---|---:|---:|---:|
+| 8x16x16 | 15.97 | 14.65 | 1.090x |
+| 32x32x32 | 27.24 | 27.34 | 0.997x |
+| 64x64x64 | 80.93 | 81.93 | 0.988x |
+| 128x64x64 | 155.04 | 161.89 | 0.958x |
+
+The step is GPU-bound: eager launches already run ahead of the GPU.
+Graphs stay **off by default**, and MPK-style mega-kernels are not worth it
+for training. Even the smallest step is about 14.6 ms of GPU time, mostly
+optimizer memory traffic (about 2 GB per step). Write-up:
+`benchmarks/t4/2026-11-29_kaggle_t4_cuda_graphs.md`.
+
+**Next:** CUTLASS fused GEMM epilogues.
 
 ## Known limits
 
