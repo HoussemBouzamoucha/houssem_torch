@@ -329,6 +329,120 @@ def _current_stream_ptr() -> int:
     return int(_cp.cuda.get_current_stream().ptr)
 
 
+# ---------------------------------------------------------------------------
+# CUDA Graphs: record a sequence of launches once, replay it with one call
+# ---------------------------------------------------------------------------
+
+class Graph:
+    """Recorded GPU work (kernels, multiplies, fills) replayed by `launch`.
+
+    A replay repeats the recorded launches exactly: the same kernel
+    arguments and the same buffer addresses. Values that change between
+    replays must be read by the kernels from device memory, written before
+    the launch (e.g. by an async upload on the same stream).
+    """
+
+    __slots__ = ("_g",)
+
+    def __init__(self, _g):
+        self._g = _g
+
+    def launch(self) -> None:
+        """Queue the whole recorded sequence on the current stream."""
+        self._g.launch()
+
+
+def capture(stream: Stream, fn) -> Graph:
+    """Record the GPU work `fn()` queues on `stream` (nothing runs).
+
+    Inside `fn` no host sync, allocation or device-to-host copy is allowed;
+    every buffer it uses must already exist. Raises if `fn` does something
+    that cannot be captured.
+    """
+    _require()
+    s = stream._s
+    with stream:
+        s.begin_capture(_rt.streamCaptureModeThreadLocal)
+        try:
+            fn()
+        except BaseException:
+            try:
+                s.end_capture()
+            except Exception:  # noqa: BLE001  (capture already invalidated)
+                pass
+            raise
+        g = s.end_capture()
+    return Graph(g)
+
+
+def profiling() -> bool:
+    """True while a `Profiler` is active (its events cannot be captured)."""
+    return _PROFILER is not None
+
+
+# Graph-safe cuBLAS. CuPy's cuBLAS bindings refuse every call while a
+# stream is being captured, so after `use_direct_gemms()` the multiplies go
+# straight to the cuBLAS library through ctypes, on a handle of our own
+# with one fixed workspace buffer (no allocation while capturing). The
+# handle is used only here, so its stream (and the workspace, which
+# cublasSetStream resets) is set again only when the stream changes: inside
+# a capture nothing but the multiplies themselves reaches cuBLAS.
+_GEMM_WS_BYTES = 8 << 20
+_DIRECT: "_DirectBlas | None" = None
+
+
+class _DirectBlas:
+    def __init__(self, nbytes):
+        import ctypes as c
+        lib = _load_cuda_lib("cublas")
+        vp, i, ll = c.c_void_p, c.c_int, c.c_longlong
+        lib.cublasCreate_v2.argtypes = [c.POINTER(vp)]
+        lib.cublasSetStream_v2.argtypes = [vp, vp]
+        lib.cublasSetWorkspace_v2.argtypes = [vp, vp, c.c_size_t]
+        lib.cublasGemmEx.argtypes = (
+            [vp, i, i, i, i, i, vp, vp, i, i, vp, i, i, vp, vp, i, i, i, i])
+        lib.cublasGemmStridedBatchedEx.argtypes = (
+            [vp, i, i, i, i, i, vp, vp, i, i, ll, vp, i, i, ll, vp, vp, i, i,
+             ll, i, i, i])
+        for f in (lib.cublasCreate_v2, lib.cublasSetStream_v2,
+                  lib.cublasSetWorkspace_v2, lib.cublasGemmEx,
+                  lib.cublasGemmStridedBatchedEx):
+            f.restype = i
+        self.lib = lib
+        self.handle = vp()
+        self._check(lib.cublasCreate_v2(c.byref(self.handle)), "create")
+        self.ws = empty(-(-int(nbytes) // 4), np.int32)
+        self.device = _cp.cuda.Device().id
+        self.stream = None
+
+    @staticmethod
+    def _check(status, what):
+        if status != 0:
+            raise RuntimeError(f"cuBLAS {what} failed (status {status})")
+
+    def bind(self):
+        """The handle, on the current stream."""
+        s = _current_stream_ptr()
+        if s != self.stream:
+            self._check(self.lib.cublasSetStream_v2(self.handle, s), "setStream")
+            self._check(self.lib.cublasSetWorkspace_v2(
+                self.handle, self.ws.ptr, self.ws.nbytes), "setWorkspace")
+            self.stream = s
+        return self.handle
+
+
+def use_direct_gemms(nbytes: int = _GEMM_WS_BYTES) -> None:
+    """Send every later `gemm` / `gemm_batched` through our own cuBLAS
+    handle (ctypes), which works inside CUDA graph capture. One device per
+    process for now."""
+    global _DIRECT
+    _require()
+    if _DIRECT is None:
+        _DIRECT = _DirectBlas(nbytes)
+    elif _DIRECT.device != _cp.cuda.Device().id:
+        raise RuntimeError("direct cuBLAS is set up for another device")
+
+
 class Timer:
     """GPU-side elapsed time between start() and stop(), in milliseconds."""
 
@@ -708,10 +822,21 @@ def _tuned_label(label, a, c, beta):
             + (" +C" if beta != 0 else ""))
 
 
+def _blas(name, *args):
+    """Call cuBLAS function `name` (CuPy's binding name; the C name is
+    cublas + Name) with the handle first: through CuPy, or directly after
+    `use_direct_gemms()`."""
+    if _DIRECT is not None:
+        fn = getattr(_DIRECT.lib, "cublas" + name[0].upper() + name[1:])
+        _DirectBlas._check(fn(_DIRECT.bind(), *args), name)
+    else:
+        getattr(_cublas, name)(_handle(), *args)
+
+
 def _gemm_ex(a, b, c, m, n, k, trans_a, trans_b, ab_type, c_type, al, be,
              algo=_CUBLAS_GEMM_DEFAULT_TENSOR_OP):
-    _cublas.gemmEx(
-        _handle(), int(trans_b), int(trans_a), n, m, k,
+    _blas(
+        "gemmEx", int(trans_b), int(trans_a), n, m, k,
         al.ctypes.data, b.ptr, ab_type, b.shape[1],
         a.ptr, ab_type, a.shape[1],
         be.ctypes.data, c.ptr, c_type, n,
@@ -753,8 +878,8 @@ def gemm_batched(a: Buffer, b: Buffer, c: Buffer, *, trans_a: bool = False,
 
 def _gemm_strided(a, b, c, m, n, k, batch, trans_a, trans_b, ab_type, c_type,
                   al, be, algo=_CUBLAS_GEMM_DEFAULT_TENSOR_OP):
-    _cublas.gemmStridedBatchedEx(
-        _handle(), int(trans_b), int(trans_a), n, m, k,
+    _blas(
+        "gemmStridedBatchedEx", int(trans_b), int(trans_a), n, m, k,
         al.ctypes.data,
         b.ptr, ab_type, b.shape[2], b.shape[1] * b.shape[2],
         a.ptr, ab_type, a.shape[2], a.shape[1] * a.shape[2],
@@ -806,15 +931,21 @@ _lt_times: dict[str, dict] = {}         # label -> {"chosen": i, "us": [...]}
 
 def _lt_load():
     """The cuBLASLt library matching CuPy's CUDA major version."""
+    return _load_cuda_lib("cublasLt")
+
+
+def _load_cuda_lib(base):
+    """A CUDA library ("cublas", "cublasLt") of CuPy's CUDA major version,
+    opened through ctypes."""
     import ctypes
     import glob
     import os
     import sys
     major = _rt.runtimeGetVersion() // 1000
     if sys.platform == "win32":
-        names, sub = [f"cublasLt64_{major}.dll"], "bin"
+        names, sub = [f"{base}64_{major}.dll"], "bin"
     else:
-        names, sub = [f"libcublasLt.so.{major}", "libcublasLt.so"], "lib"
+        names, sub = [f"lib{base}.so.{major}", f"lib{base}.so"], "lib"
     tried = []
     for name in names:          # already loaded alongside cuBLAS, or on the
         try:                    # loader path
@@ -836,7 +967,7 @@ def _lt_load():
                 return ctypes.CDLL(path)
             except OSError as exc:
                 tried.append(str(exc))
-    raise OSError("cuBLASLt not found: " + "; ".join(tried))
+    raise OSError(f"{base} not found: " + "; ".join(tried))
 
 
 def _lt():

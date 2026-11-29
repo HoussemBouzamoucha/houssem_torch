@@ -111,7 +111,7 @@ class Translator:
         es.k_embed_ln(warps, _THREADS, None, None, None, self.ids,
                       W["embedding.weight"], drv.ptr(es.pe, t * d), 1,
                       es.emb_scale, self.x[cur], self.h, self.mean, self.rstd,
-                      w, b, B, np.uint32(0), 0.0, _LN_EPS)
+                      w, b, B, None, 0.0, _LN_EPS)
         scale = 1.0 / math.sqrt(self.dk)
         for k, sub in enumerate(self.subs):
             pre = sub.prefix
@@ -119,7 +119,7 @@ class Translator:
                 drv.gemm(self.h, W[f"{pre}.up.weight"], self.u)
                 blocks, threads, rpb = es._ffn_grid(B, self.cfg.d_ff)
                 es.k_bias_act(blocks, threads, self.u, W[f"{pre}.up.bias"],
-                              self.a, None, B, self.cfg.d_ff, rpb, np.uint32(0),
+                              self.a, None, B, self.cfg.d_ff, rpb, None,
                               0.0)
                 drv.gemm(self.a, W[f"{pre}.down.weight"], self.y)
             elif sub.kind == "self":
@@ -149,7 +149,7 @@ class Translator:
             ybias = W[sub.out_bias] if sub.out_bias else None
             es.k_res_ln(warps, _THREADS, self.x[cur], self.y, ybias, None, None,
                         None, 0, 0.0, self.x[1 - cur], self.h, self.mean,
-                        self.rstd, w, b, B, np.uint32(0), 0.0, _LN_EPS)
+                        self.rstd, w, b, B, None, 0.0, _LN_EPS)
             cur = 1 - cur
         drv.gemm(self.h, W["embedding.weight"], self.logits, trans_b=True)
         return self.logits

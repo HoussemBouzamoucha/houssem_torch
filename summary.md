@@ -75,7 +75,99 @@ sentences with our own GPU decoder (KV-cache greedy and beam search):
 
 Write-up: `benchmarks/t4/2026-11-28_kaggle_t4_opus100_quality.md`.
 
-**Next:** CUDA Graphs for the TrainStep.
+## CUDA Graphs (branch `gpu/cuda-graphs`, Kaggle T4 run 2026-11-29)
+
+`TrainStep(cuda_graphs=True)` / `HT_CUDA_GRAPH=1` records the forward +
+backward (fresh and accumulating) and the update as CUDA graphs and replays
+them. Dropout seeds, 1/tokens and the lr are read from device memory. In
+graph mode cuBLAS is called through ctypes on our own handle, because
+CuPy's bindings refuse to run during capture. 63/63 GPU tests pass, and
+losses match eager runs.
+
+| B x S x T | eager ms | graph ms | speedup |
+|---|---:|---:|---:|
+| 8x16x16 | 15.97 | 14.65 | 1.090x |
+| 32x32x32 | 27.24 | 27.34 | 0.997x |
+| 64x64x64 | 80.93 | 81.93 | 0.988x |
+| 128x64x64 | 155.04 | 161.89 | 0.958x |
+
+The step is GPU-bound: eager launches already run ahead of the GPU.
+Graphs stay **off by default**, and MPK-style mega-kernels are not worth it
+for training. Even the smallest step is about 14.6 ms of GPU time, mostly
+optimizer memory traffic (about 2 GB per step). Write-up:
+`benchmarks/t4/2026-11-29_kaggle_t4_cuda_graphs.md`.
+
+## CUTLASS FFN epilogues, step 1 (branch `gpu/cutlass`, Kaggle T4 run 2026-11-29)
+
+These are standalone kernels for the FFN up-projection, built with nvcc into
+a cached library and called through ctypes. They are not in the TrainStep
+yet.
+
+| rows | forward: bias+ReLU fused | backward: ReLU/dropout mask fused |
+|---:|---:|---:|
+| 1024 | 1.60x | 1.43x |
+| 2048 | 1.62x | 1.15x |
+| 4096 | 1.39x | 1.02x |
+| 8192 | 1.30x | 0.97x |
+
+The forward kernel has no dropout yet. The backward kernel derives the mask
+from the saved activation (`a != 0`). The best tile depends on the row
+count. Estimated gain at 64x64x64: about 1.9 ms per step (~2.5%), plus
+200 MB less activation memory, because the pre-activation `u` is no longer
+stored. Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_cutlass_ffn.md`.
+
+**Step 2 (whole TrainStep, Kaggle T4 run 2026-11-29):** added
+`TrainStep(cutlass_ffn=True)` / `HT_CUTLASS_FFN=1`, with dropout in the
+forward epilogue and the tile chosen at startup. 62/62 GPU tests pass.
+
+| B x S x T | plain ms | cutlass ms | speedup | memory GB |
+|---|---:|---:|---:|---:|
+| 32x32x32 | 27.13 | 26.58 | 1.021x | 1.25 -> 1.20 |
+| 64x64x64 | 80.95 | 81.08 | 0.998x | 2.19 -> 1.99 |
+| 128x64x64 | 159.24 | 163.93 | 0.971x | 3.42 -> 3.02 |
+
+The micro-benchmark's gain does not carry over to the whole step. The
+cause has not been profiled. The flag stays **off by default**, but it is
+useful when memory is the limit. Write-up:
+`benchmarks/t4/2026-11-29_kaggle_t4_cutlass_step.md`.
+
+## d_model sweep vs torch.compile (Kaggle T4 run 2026-11-29)
+
+Head size 64, 6+6 layers, 16k vocabulary, opus-100 fr->en with at most 64
+tokens, token-budget buckets, both engines on the same card with the same
+weights and batches:
+
+| d_model | params | houssem ms | torch.compile ms | speedup | setup s | memory GB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 15.3M | 33.6 | 49.4 | **1.47x** | 7 / 136 | 1.17 / 1.55 |
+| 384 | 31.1M | 65.7 | 82.9 | **1.26x** | 4 / 121 | 1.81 / 2.18 |
+| 512 | 52.5M | 105.5 | 123.6 | **1.17x** | 3 / 123 | 2.53 / 2.86 |
+
+The lead grows as the model narrows. At small widths, the memory-bound
+work that our fusions remove is a larger share of the step. Both engines
+reach the same loss. houssem_torch ran at a lower GPU clock in every pair.
+Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_dmodel_sweep.md`.
+
+## Showcase: time to BLEU vs torch.compile (Kaggle T4 run 2026-11-29)
+
+opus-100 fr->en (933k pairs, at most 64 tokens), 10,000 steps, the same
+weights, batches and schedule, and the same card for both engines. Wall
+time includes setup and torch.compile. Both engines' BLEU comes from the
+same decoder.
+
+| d_model | engine | wall | ms/step | BLEU greedy / beam4 | training memory |
+|---:|---|---:|---:|---:|---:|
+| 256 | houssem_torch | **388 s** | 37.7 | 22.74 / 23.60 | 1.17 GB |
+| 256 | torch.compile | 673 s | 52.4 | 22.73 / 23.39 | 1.55 GB |
+| 384 | houssem_torch | **679 s** | 67.7 | 23.76 / 24.81 | 1.81 GB |
+| 384 | torch.compile | 992 s | 86.8 | 23.57 / 24.50 | 2.17 GB |
+
+Both engines reach the same quality. houssem_torch needs 1.73x / 1.46x less
+wall time for 10k steps, and is 1.99x / 1.57x faster to BLEU 20 (2.6x to
+BLEU 10, where torch.compile's ~2.5 min of compile weighs most). It is
+1.39x / 1.28x faster per step and uses 17-24% less memory. The result holds
+inside the fast path: sentences of at most 64 tokens and head size 64.
+Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_showcase_time_to_bleu.md`.
 
 ## Known limits
 
