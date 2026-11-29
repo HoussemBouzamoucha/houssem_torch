@@ -380,42 +380,67 @@ def profiling() -> bool:
     return _PROFILER is not None
 
 
-# cuBLAS workspace: by default cuBLAS takes its workspace from an internal
-# pool, and every cublasSetStream resets it to that pool. For graph capture
-# the workspace should be one fixed buffer (no allocation while capturing),
-# so once `use_gemm_workspace()` is called, every multiply sets it.
-_GEMM_WS: "Buffer | None" = None
+# Graph-safe cuBLAS. CuPy's cuBLAS bindings refuse every call while a
+# stream is being captured, so after `use_direct_gemms()` the multiplies go
+# straight to the cuBLAS library through ctypes, on a handle of our own
+# with one fixed workspace buffer (no allocation while capturing). The
+# handle is used only here, so its stream (and the workspace, which
+# cublasSetStream resets) is set again only when the stream changes: inside
+# a capture nothing but the multiplies themselves reaches cuBLAS.
 _GEMM_WS_BYTES = 8 << 20
-_cublas_lib = None
+_DIRECT: "_DirectBlas | None" = None
 
 
-def use_gemm_workspace(nbytes: int = _GEMM_WS_BYTES) -> bool:
-    """Give cuBLAS one fixed workspace buffer for every later multiply.
-    False (and nothing changes) if cublasSetWorkspace cannot be reached."""
-    global _GEMM_WS, _cublas_lib
+class _DirectBlas:
+    def __init__(self, nbytes):
+        import ctypes as c
+        lib = _load_cuda_lib("cublas")
+        vp, i, ll = c.c_void_p, c.c_int, c.c_longlong
+        lib.cublasCreate_v2.argtypes = [c.POINTER(vp)]
+        lib.cublasSetStream_v2.argtypes = [vp, vp]
+        lib.cublasSetWorkspace_v2.argtypes = [vp, vp, c.c_size_t]
+        lib.cublasGemmEx.argtypes = (
+            [vp, i, i, i, i, i, vp, vp, i, i, vp, i, i, vp, vp, i, i, i, i])
+        lib.cublasGemmStridedBatchedEx.argtypes = (
+            [vp, i, i, i, i, i, vp, vp, i, i, ll, vp, i, i, ll, vp, vp, i, i,
+             ll, i, i, i])
+        for f in (lib.cublasCreate_v2, lib.cublasSetStream_v2,
+                  lib.cublasSetWorkspace_v2, lib.cublasGemmEx,
+                  lib.cublasGemmStridedBatchedEx):
+            f.restype = i
+        self.lib = lib
+        self.handle = vp()
+        self._check(lib.cublasCreate_v2(c.byref(self.handle)), "create")
+        self.ws = empty(-(-int(nbytes) // 4), np.int32)
+        self.device = _cp.cuda.Device().id
+        self.stream = None
+
+    @staticmethod
+    def _check(status, what):
+        if status != 0:
+            raise RuntimeError(f"cuBLAS {what} failed (status {status})")
+
+    def bind(self):
+        """The handle, on the current stream."""
+        s = _current_stream_ptr()
+        if s != self.stream:
+            self._check(self.lib.cublasSetStream_v2(self.handle, s), "setStream")
+            self._check(self.lib.cublasSetWorkspace_v2(
+                self.handle, self.ws.ptr, self.ws.nbytes), "setWorkspace")
+            self.stream = s
+        return self.handle
+
+
+def use_direct_gemms(nbytes: int = _GEMM_WS_BYTES) -> None:
+    """Send every later `gemm` / `gemm_batched` through our own cuBLAS
+    handle (ctypes), which works inside CUDA graph capture. One device per
+    process for now."""
+    global _DIRECT
     _require()
-    if _GEMM_WS is not None:
-        return True
-    try:
-        if _cublas_lib is None:
-            _cublas_lib = _load_cuda_lib("cublas")
-        _cublas_lib.cublasSetWorkspace_v2
-    except (OSError, AttributeError) as exc:
-        import warnings
-        warnings.warn(f"cuBLAS workspace not set (graphs still work if "
-                      f"cuBLAS does not allocate): {exc}")
-        return False
-    _GEMM_WS = empty(-(-int(nbytes) // 4), np.int32)
-    return True
-
-
-def _set_gemm_workspace(h):
-    import ctypes
-    status = _cublas_lib.cublasSetWorkspace_v2(
-        ctypes.c_void_p(h), ctypes.c_void_p(_GEMM_WS.ptr),
-        ctypes.c_size_t(_GEMM_WS.nbytes))
-    if status != 0:
-        raise RuntimeError(f"cublasSetWorkspace failed (status {status})")
+    if _DIRECT is None:
+        _DIRECT = _DirectBlas(nbytes)
+    elif _DIRECT.device != _cp.cuda.Device().id:
+        raise RuntimeError("direct cuBLAS is set up for another device")
 
 
 class Timer:
@@ -666,8 +691,6 @@ def _shape_label(m, n, k, trans_a, trans_b, batch=None):
 def _handle():
     h = _cp.cuda.device.get_cublas_handle()
     _cublas.setStream(h, _current_stream_ptr())
-    if _GEMM_WS is not None:      # setStream resets the workspace
-        _set_gemm_workspace(h)
     return h
 
 
@@ -799,10 +822,21 @@ def _tuned_label(label, a, c, beta):
             + (" +C" if beta != 0 else ""))
 
 
+def _blas(name, *args):
+    """Call cuBLAS function `name` (CuPy's binding name; the C name is
+    cublas + Name) with the handle first: through CuPy, or directly after
+    `use_direct_gemms()`."""
+    if _DIRECT is not None:
+        fn = getattr(_DIRECT.lib, "cublas" + name[0].upper() + name[1:])
+        _DirectBlas._check(fn(_DIRECT.bind(), *args), name)
+    else:
+        getattr(_cublas, name)(_handle(), *args)
+
+
 def _gemm_ex(a, b, c, m, n, k, trans_a, trans_b, ab_type, c_type, al, be,
              algo=_CUBLAS_GEMM_DEFAULT_TENSOR_OP):
-    _cublas.gemmEx(
-        _handle(), int(trans_b), int(trans_a), n, m, k,
+    _blas(
+        "gemmEx", int(trans_b), int(trans_a), n, m, k,
         al.ctypes.data, b.ptr, ab_type, b.shape[1],
         a.ptr, ab_type, a.shape[1],
         be.ctypes.data, c.ptr, c_type, n,
@@ -844,8 +878,8 @@ def gemm_batched(a: Buffer, b: Buffer, c: Buffer, *, trans_a: bool = False,
 
 def _gemm_strided(a, b, c, m, n, k, batch, trans_a, trans_b, ab_type, c_type,
                   al, be, algo=_CUBLAS_GEMM_DEFAULT_TENSOR_OP):
-    _cublas.gemmStridedBatchedEx(
-        _handle(), int(trans_b), int(trans_a), n, m, k,
+    _blas(
+        "gemmStridedBatchedEx", int(trans_b), int(trans_a), n, m, k,
         al.ctypes.data,
         b.ptr, ab_type, b.shape[2], b.shape[1] * b.shape[2],
         a.ptr, ab_type, a.shape[2], a.shape[1] * a.shape[2],

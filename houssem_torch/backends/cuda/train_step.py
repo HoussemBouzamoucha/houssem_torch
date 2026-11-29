@@ -254,7 +254,7 @@ class TrainStep:
             # stream, so reading results from anywhere stays correct.
             self._stream = drv.Stream(non_blocking=False) if cuda_graphs else None
             if cuda_graphs:
-                drv.use_gemm_workspace()
+                drv.use_direct_gemms()
         else:
             self._share_parameters(_shared)
             if cuda_graphs and self._stream is None:
