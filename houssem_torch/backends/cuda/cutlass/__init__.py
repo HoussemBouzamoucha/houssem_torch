@@ -88,7 +88,8 @@ def build(arch: str | None = None, verbose: bool = True) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".tmp.so")
     cmd = [nvcc, "-O3", "-std=c++17", f"-arch={arch}", "--shared",
-           "-Xcompiler", "-fPIC", "-DNDEBUG", "--expt-relaxed-constexpr",
+           "-Xcompiler", "-fPIC,-Wno-deprecated-declarations", "-DNDEBUG",
+           "--expt-relaxed-constexpr",
            f"-I{inc / 'include'}", f"-I{inc / 'tools' / 'util' / 'include'}",
            str(_SOURCE), "-o", str(tmp)]
     if verbose:

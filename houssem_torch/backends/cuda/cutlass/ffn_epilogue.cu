@@ -36,7 +36,7 @@ using Row = cutlass::layout::RowMajor;
 using Col = cutlass::layout::ColumnMajor;
 constexpr int kVec = 128 / cutlass::sizeof_bits<half>::value;   // 8
 
-__device__ __forceinline__ unsigned mix32(unsigned h) {  // = kernels.cu
+CUTLASS_HOST_DEVICE unsigned mix32(unsigned h) {  // = kernels.cu
   h ^= h >> 16; h *= 0x85EBCA6Bu;
   h ^= h >> 13; h *= 0xC2B2AE35u;
   h ^= h >> 16;
