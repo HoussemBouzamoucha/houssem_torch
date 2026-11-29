@@ -131,7 +131,25 @@ cause has not been profiled. The flag stays **off by default**, but it is
 useful when memory is the limit. Write-up:
 `benchmarks/t4/2026-11-29_kaggle_t4_cutlass_step.md`.
 
-**Next:** GPU checkpoint/resume.
+## d_model sweep vs torch.compile (Kaggle T4 run 2026-11-29)
+
+Head size 64, 6+6 layers, 16k vocabulary, opus-100 fr->en with at most 64
+tokens, token-budget buckets, both engines on the same card with the same
+weights and batches:
+
+| d_model | params | houssem ms | torch.compile ms | speedup | setup s | memory GB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 15.3M | 33.6 | 49.4 | **1.47x** | 7 / 136 | 1.17 / 1.55 |
+| 384 | 31.1M | 65.7 | 82.9 | **1.26x** | 4 / 121 | 1.81 / 2.18 |
+| 512 | 52.5M | 105.5 | 123.6 | **1.17x** | 3 / 123 | 2.53 / 2.86 |
+
+The lead grows as the model narrows. At small widths, the memory-bound
+work that our fusions remove is a larger share of the step. Both engines
+reach the same loss. houssem_torch ran at a lower GPU clock in every pair.
+Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_dmodel_sweep.md`.
+
+**Next:** a showcase run at d_model 256: wall time to a BLEU target,
+houssem_torch vs torch.compile.
 
 ## Known limits
 

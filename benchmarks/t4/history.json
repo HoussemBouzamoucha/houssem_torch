@@ -1325,6 +1325,59 @@
    },
    "tests": "62/62 GPU tests passed",
    "notes": "Micro-benchmark gain does not carry over: 1.02x at 32x32x32, 1.00x at 64x64x64, 0.97x at 128x64x64; memory -4..-12%. Kept off by default (HT_CUTLASS_FFN=1). Cause not profiled."
+  },
+  {
+   "date": "2026-11-29",
+   "commit": "3a55316",
+   "branch": "gpu/cutlass",
+   "script": "benchmarks/dmodel_sweep_kaggle.py",
+   "kind": "d_model sweep, houssem_torch vs torch.compile, same card (cuda:1)",
+   "setup": "head size 64, d_ff 4d, 6+6 layers, vocab 16384, opus-100 fr->en <= 64 tokens, buckets 16/32/48/64 x 368/144/88/64 pairs, ~3005 target tokens/step, fp16, clip 1.0; median 3 x 100 steps",
+   "results": {
+    "256": {
+     "ht_ms": 33.6,
+     "torch_ms": 49.4,
+     "speedup": 1.47,
+     "setup_s": [
+      7.3,
+      135.7
+     ],
+     "mem_gb": [
+      1.17,
+      1.55
+     ],
+     "params_m": 15.3
+    },
+    "384": {
+     "ht_ms": 65.7,
+     "torch_ms": 82.9,
+     "speedup": 1.26,
+     "setup_s": [
+      3.5,
+      121.0
+     ],
+     "mem_gb": [
+      1.81,
+      2.18
+     ],
+     "params_m": 31.1
+    },
+    "512": {
+     "ht_ms": 105.5,
+     "torch_ms": 123.6,
+     "speedup": 1.17,
+     "setup_s": [
+      2.9,
+      122.5
+     ],
+     "mem_gb": [
+      2.53,
+      2.86
+     ],
+     "params_m": 52.5
+    }
+   },
+   "notes": "Lead grows as d_model shrinks (Amdahl): 1.17x / 1.26x / 1.47x. houssem ran at a lower SM clock in every pair (840 vs 1035 MHz at d384). Showcase run: d_model 256."
   }
  ]
 }
