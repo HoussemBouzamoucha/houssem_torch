@@ -37,8 +37,10 @@ the CPU while following the same distribution.
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +60,7 @@ _ATT_BWD_WARPS = 16  # warps per fused-attention backward block (T4: 16 > 8 > 4)
 _ATT_QREG = 0        # 1: forward reads Q into registers (less smem; T4: ~5 us slower)
 _SMEM_LIMIT = 65536  # dynamic + static shared memory per block on sm_75
 _CE_THREADS = 512    # register-resident cross-entropy block size
+_N_SCALARS = 11      # device scalars, see kernels.cu ("Optimizer"); [10] = lr
 
 
 def _vec_width(n, half, limit=None):
@@ -81,6 +84,39 @@ def attn_smem(lq, lk, dk, qreg=_ATT_QREG):
     bwd = 2 * ((2 * qp + 2 * kp) * lds + 2 * qp * ldp)
     static = 4 * kp + 4 * qp + 12 * dk
     return fwd, bwd, static
+
+
+class _Staging:
+    """Two pinned host slots for small per-step uploads, used alternately.
+
+    An upload from pinned memory is queued behind the previous step without
+    the host waiting for the GPU (from pageable memory CUDA would wait), so
+    the next step's launches overlap the current step. A slot is refilled
+    only after the GPU has consumed its last upload.
+
+        arrays = staging.acquire()     # host arrays of this slot
+        ... fill them, queue copy_from_async uploads ...
+        staging.release()              # marks the slot busy until copied
+    """
+
+    def __init__(self, specs):
+        self._slots = [tuple(drv.pinned_empty(shape, dtype) for shape, dtype
+                             in specs) for _ in range(2)]
+        self._done = [drv.Event(), drv.Event()]
+        self._used = [False, False]
+        self._next = 0
+        self._cur = 0
+
+    def acquire(self):
+        slot = self._cur = self._next
+        self._next ^= 1
+        if self._used[slot]:
+            self._done[slot].synchronize()
+        return self._slots[slot]
+
+    def release(self):
+        self._done[self._cur].record()
+        self._used[self._cur] = True
 
 
 @dataclass
@@ -129,6 +165,15 @@ class TrainStep:
                   extra forward + backward; choices are shared process-wide).
                   Off by default: on the T4, cuBLAS's default was already
                   the fastest for 16 of 18 shapes (2026-11-26).
+    cuda_graphs:  record each kind of call (a fresh or an accumulating
+                  forward + backward, the optimizer update) as a CUDA graph
+                  the second time it runs and replay it afterwards: one
+                  launch instead of hundreds. None: on if the environment
+                  variable HT_CUDA_GRAPH is "1". Per-step values (dropout
+                  seeds, the loss normaliser, the learning rate) are read by
+                  the kernels from device memory in both modes, so a graph
+                  step computes the same as an eager one. Evaluation and
+                  `train=False` calls always run eagerly.
 
     `with_shape` builds another step for a different batch shape that
     trains the same parameters (see `BucketedTrainStep`).
@@ -142,6 +187,7 @@ class TrainStep:
                  growth_interval: int = 2000, device: int = 0,
                  fused_attention: bool = True, tune_gemms: bool = False,
                  fused_epilogues: bool | str = False,
+                 cuda_graphs: bool | None = None,
                  _shared: TrainStep | None = None,
                  _arena: drv.Arena | None = None):
         if not drv.is_available():
@@ -157,6 +203,9 @@ class TrainStep:
         if max(src_len, tgt_len) > cfg.max_len:
             raise ValueError(f"sequence length exceeds max_len {cfg.max_len}")
         drv.set_device(device)
+        if cuda_graphs is None:
+            cuda_graphs = os.environ.get("HT_CUDA_GRAPH", "") == "1"
+        cuda_graphs = bool(cuda_graphs)
         self._model = model
         self._options = dict(precision=precision, betas=betas, eps=eps,
                              weight_decay=weight_decay,
@@ -165,7 +214,11 @@ class TrainStep:
                              growth_interval=growth_interval, device=device,
                              fused_attention=fused_attention,
                              tune_gemms=tune_gemms,
-                             fused_epilogues=fused_epilogues)
+                             fused_epilogues=fused_epilogues,
+                             cuda_graphs=cuda_graphs)
+        self.cuda_graphs = cuda_graphs
+        self._graphs: dict = {}       # call kind -> drv.Graph
+        self._ran: set = set()        # call kinds that ran once eagerly
         self.cfg = cfg
         self.B, self.S, self.T = batch_size, src_len, tgt_len
         self.precision = precision
@@ -196,20 +249,32 @@ class TrainStep:
 
         if _shared is None:
             self._build_parameters(model)
+            # Graph capture needs a stream other than the legacy default
+            # one. A blocking stream still orders against the default
+            # stream, so reading results from anywhere stays correct.
+            self._stream = drv.Stream(non_blocking=False) if cuda_graphs else None
+            if cuda_graphs:
+                drv.use_gemm_workspace()
         else:
             self._share_parameters(_shared)
+            if cuda_graphs and self._stream is None:
+                raise ValueError("with_shape: cuda_graphs must match the "
+                                 "step it shares parameters with")
         self._compile()
         self._build_plan()
         if self.lt_ffn:
             self.lt_ffn = self._probe_lt_ffn(self.lt_ffn)
 
         if _shared is None:
-            self.scalars = drv.zeros(10, np.float32)
-            s = np.zeros(10, np.float32)
+            self.scalars = drv.zeros(_N_SCALARS, np.float32)
+            s = np.zeros(_N_SCALARS, np.float32)
             s[0] = init_scale if self.half else 1.0
             self.scalars.copy_from(s)
         else:
             self.scalars = _shared.scalars
+        # The learning rate reaches the AdamW kernel through scalars[10],
+        # uploaded from one of two pinned slots before each update.
+        self._lr_stage = _Staging([((1,), np.float32)])
         self._count = 1
         if tune_gemms:
             self._warm_up(tune=True)
@@ -253,7 +318,7 @@ class TrainStep:
 
     def _share_parameters(self, other):
         for k in ("names", "shapes", "offsets", "n_params", "master", "work",
-                  "grad", "m", "v", "W", "G", "_rng"):
+                  "grad", "m", "v", "W", "G", "_rng", "_stream"):
             setattr(self, k, getattr(other, k))
 
     def _act(self, shape, dtype=None):
@@ -385,17 +450,6 @@ class TrainStep:
         self.src_ids = drv.zeros((B, self.S), np.int32)
         self.tgt_in_ids = drv.zeros((B, self.T), np.int32)
         self.tgt_out_ids = drv.zeros((B, self.T), np.int32)
-        # Two pinned host slots for the ids: a batch's upload is queued
-        # behind the previous step without the host waiting for the GPU (an
-        # upload from pageable memory would wait), so the next step's
-        # launches overlap the current step. A slot is refilled only after
-        # the GPU has consumed its last upload.
-        self._stage = [tuple(drv.pinned_empty(b.shape, np.int32) for b in
-                             (self.src_ids, self.tgt_in_ids, self.tgt_out_ids))
-                       for _ in range(2)]
-        self._stage_done = [drv.Event(), drv.Event()]
-        self._stage_used = [False, False]
-        self._slot = 0
         self.pe = drv.from_numpy(sinusoidal_position_encoding(cfg.max_len, d))
         ones = np.ones(B * max(self.S, self.T), self.dtype)
         self.ones = drv.from_numpy(ones)
@@ -441,7 +495,13 @@ class TrainStep:
             for sub in st.subs:
                 self._alloc_sub(st, sub)
         self.logits = self._act((self.dec.M, cfg.vocab_size))
-        self._seeds = np.zeros(self._n_seeds, np.uint32)
+        # Per-batch values the kernels read from device memory (so a
+        # recorded graph picks up new ones): one dropout seed per site,
+        # then 1 / target tokens as fp32 bits. Uploaded with the ids.
+        self.step_vals = drv.zeros(self._n_seeds + 1, np.int32)
+        self._stage = _Staging([(b.shape, np.int32) for b in
+                                (self.src_ids, self.tgt_in_ids,
+                                 self.tgt_out_ids, self.step_vals)])
 
     def _alloc_sub(self, st, sub):
         B, H, dk, d = self.B, self.H, self.dk, self.d
@@ -543,7 +603,12 @@ class TrainStep:
                      self.dk, parts)
 
     def _seed(self, i):
-        return np.uint32(self._seeds[i])
+        """Kernel argument: address of dropout site i's seed for this batch."""
+        return drv.ptr(self.step_vals, i)
+
+    def _inv_count(self):
+        """Kernel argument: address of 1 / target tokens for this batch."""
+        return drv.ptr(self.step_vals, self._n_seeds)
 
     # ------------------------------------------------------------------
     # Forward
@@ -566,7 +631,7 @@ class TrainStep:
         pad = cfg.pad_id
         args = (float(cfg.label_smoothing),
                 int(cfg.label_smoothing_mode == "non_target"), pad, pad,
-                self.scalars, 1.0 / self._count, self.scalars[2:3])
+                self.scalars, self._inv_count(), self.scalars[2:3])
         if self.k_ce_reg is not None:
             self.k_ce_reg(dec.M, _CE_THREADS, self.logits, self.tgt_out_ids, *args)
         else:
@@ -768,7 +833,7 @@ class TrainStep:
                       g_y if prev_seed is not None else None,
                       self.G[prev_bias] if (prev_seed is not None and prev_bias)
                       else None,
-                      self._seed(prev_seed) if prev_seed is not None else np.uint32(0),
+                      self._seed(prev_seed) if prev_seed is not None else None,
                       self._p_res, st.M)
         return g_x, g_y
 
@@ -881,7 +946,29 @@ class TrainStep:
     # Public API
     # ------------------------------------------------------------------
 
-    def _load_batch(self, src, tgt_in, tgt_out):
+    def _on_stream(self):
+        """Context running this step's work on its own stream (graph mode)."""
+        return self._stream if self._stream is not None else contextlib.nullcontext()
+
+    def _run(self, kind, fn):
+        """Queue fn's GPU work: eagerly, or (graph mode) as a replay of its
+        recording. The first call of each kind runs eagerly (it allocates
+        any buffer made on first use), the second records then replays."""
+        if not self.cuda_graphs or drv.profiling():
+            fn()
+            return
+        g = self._graphs.get(kind)
+        if g is None:
+            if kind not in self._ran:
+                self._ran.add(kind)
+                fn()
+                return
+            g = self._graphs[kind] = drv.capture(self._stream, fn)
+        g.launch()
+
+    def _load_batch(self, src, tgt_in, tgt_out, tokens=None, seeds=None):
+        """Queue the uploads of a batch's ids, its dropout seeds (None:
+        zeros) and 1 / its target tokens (`tokens`, default counted)."""
         src, tgt_in, tgt_out = (np.asarray(a) for a in (src, tgt_in, tgt_out))
         want = {"src": (self.B, self.S), "tgt_in": (self.B, self.T),
                 "tgt_out": (self.B, self.T)}
@@ -889,18 +976,20 @@ class TrainStep:
             if a.shape != want[name]:
                 raise ValueError(f"{name} must have shape {want[name]} (the "
                                  f"shape this step was built for), got {a.shape}")
-        slot = self._slot
-        self._slot ^= 1
-        if self._stage_used[slot]:
-            self._stage_done[slot].synchronize()
-        host = self._stage[slot]
-        for h, a, buf in zip(host, (src, tgt_in, tgt_out),
-                             (self.src_ids, self.tgt_in_ids, self.tgt_out_ids)):
+        if tokens is None:
+            self._count = target_tokens(tgt_out, self.cfg.pad_id)
+        else:
+            self._count = max(int(tokens), 1)
+        host = self._stage.acquire()
+        for h, a in zip(host, (src, tgt_in, tgt_out)):
             h[...] = a
+        vals = host[3]
+        vals[:-1] = 0 if seeds is None else seeds.view(np.int32)
+        vals[-1:].view(np.float32)[0] = 1.0 / self._count
+        for h, buf in zip(host, (self.src_ids, self.tgt_in_ids,
+                                 self.tgt_out_ids, self.step_vals)):
             buf.copy_from_async(h)
-        self._stage_done[slot].record()
-        self._stage_used[slot] = True
-        self._count = target_tokens(tgt_out, self.cfg.pad_id)
+        self._stage.release()
 
     def forward_backward(self, src, tgt_in, tgt_out, train: bool = True, *,
                          accumulate: bool = False,
@@ -915,11 +1004,18 @@ class TrainStep:
             the target tokens of all the micro-batches together, so the sum
             is the mean over the whole batch. See `accumulate_step`.
         """
-        self._load_batch(src, tgt_in, tgt_out)
-        if tokens is not None:
-            self._count = max(int(tokens), 1)
-        self._seeds = self._rng.integers(0, 2 ** 32, size=self._n_seeds,
-                                         dtype=np.uint32)
+        seeds = self._rng.integers(0, 2 ** 32, size=self._n_seeds,
+                                   dtype=np.uint32)
+        with self._on_stream():
+            self._load_batch(src, tgt_in, tgt_out, tokens, seeds)
+            if train:
+                self._run(("fb", bool(accumulate)),
+                          lambda: self._fb_device(accumulate, True))
+            else:
+                self._fb_device(accumulate, False)
+
+    def _fb_device(self, accumulate, train):
+        """The GPU work of forward_backward (the batch already uploaded)."""
         if not accumulate:
             with drv.region("optimizer"):
                 self.grad.fill_(0)
@@ -929,10 +1025,15 @@ class TrainStep:
 
     def update(self, lr: float) -> None:
         """Gradient norm, loss-scale bookkeeping, clipping and AdamW."""
-        with drv.region("optimizer"):
-            self._update(lr)
+        with self._on_stream():
+            (host,) = self._lr_stage.acquire()
+            host[0] = lr
+            self.scalars[10:11].copy_from_async(host)
+            self._lr_stage.release()
+            with drv.region("optimizer"):
+                self._run("update", self._update)
 
-    def _update(self, lr):
+    def _update(self):
         n = self.n_params
         n4 = n // 4
         self.k_sumsq(self._grid(n4), _THREADS, self.grad, n4, self.scalars[1:2])
@@ -940,7 +1041,7 @@ class TrainStep:
                        float(self.max_grad_norm or 0.0), int(self.half),
                        int(self.growth_interval))
         self.k_adamw(self._grid(n4), _THREADS, self.master, self.grad, self.m,
-                     self.v, self.work, n4, self.scalars, float(lr), self.beta1,
+                     self.v, self.work, n4, self.scalars, self.beta1,
                      self.beta2, self.adam_eps, self.weight_decay, 1)
 
     def __call__(self, src, tgt_in, tgt_out, lr: float) -> None:
@@ -959,9 +1060,10 @@ class TrainStep:
 
     def evaluate(self, src, tgt_in, tgt_out) -> float:
         """Loss without dropout and without updating anything (waits)."""
-        self._load_batch(src, tgt_in, tgt_out)
-        self.k_reset(1, 1, self.scalars)
-        self._forward(train=False)
+        with self._on_stream():
+            self._load_batch(src, tgt_in, tgt_out)
+            self.k_reset(1, 1, self.scalars)
+            self._forward(train=False)
         return float(self.scalars[2:3].numpy()[0])
 
     def encode(self, src) -> drv.Buffer:

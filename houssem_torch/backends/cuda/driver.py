@@ -329,6 +329,95 @@ def _current_stream_ptr() -> int:
     return int(_cp.cuda.get_current_stream().ptr)
 
 
+# ---------------------------------------------------------------------------
+# CUDA Graphs: record a sequence of launches once, replay it with one call
+# ---------------------------------------------------------------------------
+
+class Graph:
+    """Recorded GPU work (kernels, multiplies, fills) replayed by `launch`.
+
+    A replay repeats the recorded launches exactly: the same kernel
+    arguments and the same buffer addresses. Values that change between
+    replays must be read by the kernels from device memory, written before
+    the launch (e.g. by an async upload on the same stream).
+    """
+
+    __slots__ = ("_g",)
+
+    def __init__(self, _g):
+        self._g = _g
+
+    def launch(self) -> None:
+        """Queue the whole recorded sequence on the current stream."""
+        self._g.launch()
+
+
+def capture(stream: Stream, fn) -> Graph:
+    """Record the GPU work `fn()` queues on `stream` (nothing runs).
+
+    Inside `fn` no host sync, allocation or device-to-host copy is allowed;
+    every buffer it uses must already exist. Raises if `fn` does something
+    that cannot be captured.
+    """
+    _require()
+    s = stream._s
+    with stream:
+        s.begin_capture(_rt.streamCaptureModeThreadLocal)
+        try:
+            fn()
+        except BaseException:
+            try:
+                s.end_capture()
+            except Exception:  # noqa: BLE001  (capture already invalidated)
+                pass
+            raise
+        g = s.end_capture()
+    return Graph(g)
+
+
+def profiling() -> bool:
+    """True while a `Profiler` is active (its events cannot be captured)."""
+    return _PROFILER is not None
+
+
+# cuBLAS workspace: by default cuBLAS takes its workspace from an internal
+# pool, and every cublasSetStream resets it to that pool. For graph capture
+# the workspace should be one fixed buffer (no allocation while capturing),
+# so once `use_gemm_workspace()` is called, every multiply sets it.
+_GEMM_WS: "Buffer | None" = None
+_GEMM_WS_BYTES = 8 << 20
+_cublas_lib = None
+
+
+def use_gemm_workspace(nbytes: int = _GEMM_WS_BYTES) -> bool:
+    """Give cuBLAS one fixed workspace buffer for every later multiply.
+    False (and nothing changes) if cublasSetWorkspace cannot be reached."""
+    global _GEMM_WS, _cublas_lib
+    _require()
+    if _GEMM_WS is not None:
+        return True
+    try:
+        if _cublas_lib is None:
+            _cublas_lib = _load_cuda_lib("cublas")
+        _cublas_lib.cublasSetWorkspace_v2
+    except (OSError, AttributeError) as exc:
+        import warnings
+        warnings.warn(f"cuBLAS workspace not set (graphs still work if "
+                      f"cuBLAS does not allocate): {exc}")
+        return False
+    _GEMM_WS = empty(-(-int(nbytes) // 4), np.int32)
+    return True
+
+
+def _set_gemm_workspace(h):
+    import ctypes
+    status = _cublas_lib.cublasSetWorkspace_v2(
+        ctypes.c_void_p(h), ctypes.c_void_p(_GEMM_WS.ptr),
+        ctypes.c_size_t(_GEMM_WS.nbytes))
+    if status != 0:
+        raise RuntimeError(f"cublasSetWorkspace failed (status {status})")
+
+
 class Timer:
     """GPU-side elapsed time between start() and stop(), in milliseconds."""
 
@@ -577,6 +666,8 @@ def _shape_label(m, n, k, trans_a, trans_b, batch=None):
 def _handle():
     h = _cp.cuda.device.get_cublas_handle()
     _cublas.setStream(h, _current_stream_ptr())
+    if _GEMM_WS is not None:      # setStream resets the workspace
+        _set_gemm_workspace(h)
     return h
 
 
@@ -806,15 +897,21 @@ _lt_times: dict[str, dict] = {}         # label -> {"chosen": i, "us": [...]}
 
 def _lt_load():
     """The cuBLASLt library matching CuPy's CUDA major version."""
+    return _load_cuda_lib("cublasLt")
+
+
+def _load_cuda_lib(base):
+    """A CUDA library ("cublas", "cublasLt") of CuPy's CUDA major version,
+    opened through ctypes."""
     import ctypes
     import glob
     import os
     import sys
     major = _rt.runtimeGetVersion() // 1000
     if sys.platform == "win32":
-        names, sub = [f"cublasLt64_{major}.dll"], "bin"
+        names, sub = [f"{base}64_{major}.dll"], "bin"
     else:
-        names, sub = [f"libcublasLt.so.{major}", "libcublasLt.so"], "lib"
+        names, sub = [f"lib{base}.so.{major}", f"lib{base}.so"], "lib"
     tried = []
     for name in names:          # already loaded alongside cuBLAS, or on the
         try:                    # loader path
@@ -836,7 +933,7 @@ def _lt_load():
                 return ctypes.CDLL(path)
             except OSError as exc:
                 tried.append(str(exc))
-    raise OSError("cuBLASLt not found: " + "; ".join(tried))
+    raise OSError(f"{base} not found: " + "; ".join(tried))
 
 
 def _lt():

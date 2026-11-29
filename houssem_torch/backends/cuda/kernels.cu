@@ -21,7 +21,10 @@
 //
 // Dropout masks are never stored: keep/drop for element i of a dropout
 // site is a hash of (seed, i), so the backward pass regenerates exactly the
-// mask the forward pass used. Each site gets a fresh seed every step.
+// mask the forward pass used. Each site gets a fresh seed every step, read
+// from device memory (a pointer argument; null means 0) so that a recorded
+// CUDA graph picks up new seeds on every replay. The same holds for the
+// loss normaliser (cross_entropy) and the learning rate (scalars[10]).
 
 #include <cuda_fp16.h>
 
@@ -205,7 +208,8 @@ extern "C" __global__ void add_ln_fwd(
         T* __restrict__ x_out, T* __restrict__ h,
         float* __restrict__ mean_out, float* __restrict__ rstd_out,
         const T* __restrict__ w, const T* __restrict__ b,
-        int rows, unsigned seed, float p, float eps) {
+        int rows, const unsigned* __restrict__ seedp, float p, float eps) {
+    const unsigned seed = seedp ? *seedp : 0u;
     int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (row >= rows) return;
@@ -301,7 +305,8 @@ extern "C" __global__ void ln_bwd(
         const T* __restrict__ w, T* __restrict__ g_x, int accum,
         float* __restrict__ dw, float* __restrict__ db,
         T* __restrict__ g_y_prev, float* __restrict__ db_prev,
-        unsigned seed_prev, float p_prev, int rows) {
+        const unsigned* __restrict__ seedp_prev, float p_prev, int rows) {
+    const unsigned seed_prev = seedp_prev ? *seedp_prev : 0u;
     __shared__ float s_red[LN_WARPS][D];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float pdw[VPT], pdb[VPT], pdy[VPT], wv[VPT];
@@ -368,8 +373,9 @@ extern "C" __global__ void ln_bwd(
 // Rows whose id is padding_idx (>= 0) send nothing.
 extern "C" __global__ void embed_bwd(
         const T* __restrict__ g_x, const int* __restrict__ ids,
-        float* __restrict__ dE, int rows, int d, unsigned seed, float p,
+        float* __restrict__ dE, int rows, int d, const unsigned* __restrict__ seedp, float p,
         float emb_scale, int padding_idx) {
+    const unsigned seed = seedp ? *seedp : 0u;
     size_t n = (size_t)rows * d;
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
          i += (size_t)gridDim.x * blockDim.x) {
@@ -415,7 +421,8 @@ __device__ __forceinline__ float act_grad(float x) {
 extern "C" __global__ void bias_act_fwd(
         T* __restrict__ u, const T* __restrict__ bias, T* __restrict__ a,
         unsigned char* __restrict__ mask,
-        int rows, int cols, int rpb, unsigned seed, float p) {
+        int rows, int cols, int rpb, const unsigned* __restrict__ seedp, float p) {
+    const unsigned seed = seedp ? *seedp : 0u;
     int c = threadIdx.x * EVW;
     if (c >= cols) return;
     float bb[EVW];
@@ -464,7 +471,8 @@ extern "C" __global__ void acc_f32(const float* __restrict__ src,
 // bias_act_fwd.
 extern "C" __global__ void act_bwd(
         T* __restrict__ g, const T* __restrict__ u, float* __restrict__ dbias,
-        int rows, int cols, int rpb, unsigned seed, float p) {
+        int rows, int cols, int rpb, const unsigned* __restrict__ seedp, float p) {
+    const unsigned seed = seedp ? *seedp : 0u;
     int c = threadIdx.x * EVW;
     if (c >= cols) return;
     float part[EVW];
@@ -543,7 +551,8 @@ __device__ __forceinline__ bool is_masked(const int* kid, int b, int q, int k,
 extern "C" __global__ void softmax_fwd(
         const T* __restrict__ S, T* __restrict__ P, T* __restrict__ Pd,
         const int* __restrict__ kid, int rows, int LQ, int H, int pad_id,
-        unsigned seed, float p) {
+        const unsigned* __restrict__ seedp, float p) {
+    const unsigned seed = seedp ? *seedp : 0u;
     int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (row >= rows) return;
@@ -585,7 +594,8 @@ extern "C" __global__ void softmax_fwd(
 extern "C" __global__ void softmax_bwd(
         T* __restrict__ dPd, const T* __restrict__ P,
         const int* __restrict__ kid, int rows, int LQ, int H, int pad_id,
-        unsigned seed, float p) {
+        const unsigned* __restrict__ seedp, float p) {
+    const unsigned seed = seedp ? *seedp : 0u;
     int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (row >= rows) return;
@@ -858,8 +868,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32) attn_fwd(
         const __half* __restrict__ k, int ks, const __half* __restrict__ kb,
         const __half* __restrict__ v, int vs, const __half* __restrict__ vb,
         const int* __restrict__ kid, __half* __restrict__ out, int os,
-        float* __restrict__ lse, int H, int pad_id, unsigned seed, float p,
+        float* __restrict__ lse, int H, int pad_id, const unsigned* __restrict__ seedp, float p,
         float alpha) {
+    const unsigned seed = seedp ? *seedp : 0u;
     constexpr int NTHR = NW * 32;
     extern __shared__ __align__(16) unsigned char smem[];
 #if QREG
@@ -1035,7 +1046,8 @@ extern "C" __global__ void __launch_bounds__(NWB * 32) attn_bwd(
         __half* __restrict__ dq, int dqs, __half* __restrict__ dk, int dks,
         __half* __restrict__ dv, int dvs,
         float* __restrict__ dqb, float* __restrict__ dkb, float* __restrict__ dvb,
-        int H, int pad_id, unsigned seed, float p, float alpha) {
+        int H, int pad_id, const unsigned* __restrict__ seedp, float p, float alpha) {
+    const unsigned seed = seedp ? *seedp : 0u;
     constexpr int QT = AQP / 16, KT = AKP / 16;
     constexpr int KS = att_ksplit(NWB / QT);
     constexpr int DSQ = att_dsplit(NWB / QT), NDQ = NT_D / DSQ;
@@ -1246,8 +1258,9 @@ __device__ __forceinline__ float ce_target(int c, int t, float w, float eps,
 extern "C" __global__ void cross_entropy(
         T* __restrict__ logits, const int* __restrict__ targets, int V,
         float eps, int non_target, int pad, int ignore,
-        const float* __restrict__ scalars, float inv_count,
+        const float* __restrict__ scalars, const float* __restrict__ inv_countp,
         float* __restrict__ loss_sum) {
+    const float inv_count = *inv_countp;
     __shared__ float red[32];
     __shared__ float s_xt, s_xpad;
     int row = blockIdx.x;
@@ -1289,8 +1302,9 @@ extern "C" __global__ void cross_entropy(
 extern "C" __global__ void cross_entropy_reg(
         T* __restrict__ logits, const int* __restrict__ targets,
         float eps, int non_target, int pad, int ignore,
-        const float* __restrict__ scalars, float inv_count,
+        const float* __restrict__ scalars, const float* __restrict__ inv_countp,
         float* __restrict__ loss_sum) {
+    const float inv_count = *inv_countp;
     __shared__ float red[32];
     __shared__ float s_xt, s_xpad;
     int row = blockIdx.x;
@@ -1357,6 +1371,7 @@ extern "C" __global__ void cross_entropy_reg(
 //          [3] grad coefficient (unscale * clip)  [4] skip (overflow)
 //          [5] step count  [6] 1-b1^t  [7] 1-b2^t  [8] good steps since
 //          last scale change  [9] grad norm (unscaled, before clipping)
+//          [10] learning rate (uploaded before each update)
 
 extern "C" __global__ void reset_scalars(float* s) {
     s[1] = 0.f;
@@ -1416,7 +1431,8 @@ extern "C" __global__ void step_prepare(float* s, float b1, float b2,
 extern "C" __global__ void adamw(
         float* p, const float* __restrict__ g, float* __restrict__ m,
         float* __restrict__ v, T* p_work, int n4, const float* __restrict__ s,
-        float lr, float b1, float b2, float eps, float wd, int decoupled) {
+        float b1, float b2, float eps, float wd, int decoupled) {
+    const float lr = s[10];
     if (s[4] != 0.f) return;  // overflow: skip this step
     float coef = s[3], bc1 = s[6], bc2 = s[7];
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4;
