@@ -97,7 +97,27 @@ for training. Even the smallest step is about 14.6 ms of GPU time, mostly
 optimizer memory traffic (about 2 GB per step). Write-up:
 `benchmarks/t4/2026-11-29_kaggle_t4_cuda_graphs.md`.
 
-**Next:** CUTLASS fused GEMM epilogues.
+## CUTLASS FFN epilogues, step 1 (branch `gpu/cutlass`, Kaggle T4 run 2026-11-29)
+
+These are standalone kernels for the FFN up-projection, built with nvcc into
+a cached library and called through ctypes. They are not in the TrainStep
+yet.
+
+| rows | forward: bias+ReLU fused | backward: ReLU/dropout mask fused |
+|---:|---:|---:|
+| 1024 | 1.60x | 1.43x |
+| 2048 | 1.62x | 1.15x |
+| 4096 | 1.39x | 1.02x |
+| 8192 | 1.30x | 0.97x |
+
+The forward kernel has no dropout yet. The backward kernel derives the mask
+from the saved activation (`a != 0`). The best tile depends on the row
+count. Estimated gain at 64x64x64: about 1.9 ms per step (~2.5%), plus
+200 MB less activation memory, because the pre-activation `u` is no longer
+stored. Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_cutlass_ffn.md`.
+
+**Next:** dropout in the forward epilogue, tile choice at startup, then
+wire the kernels into the TrainStep behind a flag.
 
 ## Known limits
 
