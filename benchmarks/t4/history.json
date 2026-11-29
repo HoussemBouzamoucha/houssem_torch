@@ -1378,6 +1378,78 @@
     }
    },
    "notes": "Lead grows as d_model shrinks (Amdahl): 1.17x / 1.26x / 1.47x. houssem ran at a lower SM clock in every pair (840 vs 1035 MHz at d384). Showcase run: d_model 256."
+  },
+  {
+   "date": "2026-11-29",
+   "commit": "d2d030f",
+   "branch": "gpu/cutlass",
+   "script": "benchmarks/showcase_kaggle.py (Save & Run All)",
+   "kind": "showcase: time to BLEU, houssem_torch vs torch.compile, same card (cuda:1)",
+   "data": "opus-100 fr->en, 933,333 pairs <= 64 tokens, 2000 test sentences",
+   "setup": "vocab 16384, head size 64, d_ff 4d, 6+6 layers, buckets 16/32/48/64 x 368/144/88/64 pairs (~3014 target tokens/step), 10000 steps, Noam warmup 2000, fp16, clip 1.0; wall incl. setup/compile, BLEU eval excluded; same decoder for both",
+   "results": {
+    "256": {
+     "ht": {
+      "wall_s": 388,
+      "ms": 37.7,
+      "bleu": 22.74,
+      "beam4": 23.6,
+      "mem_gb": 1.17
+     },
+     "torch": {
+      "wall_s": 673,
+      "ms": 52.4,
+      "bleu": 22.73,
+      "beam4": 23.39,
+      "mem_gb": 1.55
+     },
+     "time_to_bleu_s": {
+      "10": [
+       110,
+       290
+      ],
+      "15": [
+       146,
+       339
+      ],
+      "20": [
+       233,
+       464
+      ]
+     }
+    },
+    "384": {
+     "ht": {
+      "wall_s": 679,
+      "ms": 67.7,
+      "bleu": 23.76,
+      "beam4": 24.81,
+      "mem_gb": 1.81
+     },
+     "torch": {
+      "wall_s": 992,
+      "ms": 86.8,
+      "bleu": 23.57,
+      "beam4": 24.5,
+      "mem_gb": 2.17
+     },
+     "time_to_bleu_s": {
+      "10": [
+       176,
+       345
+      ],
+      "15": [
+       233,
+       415
+      ],
+      "20": [
+       373,
+       588
+      ]
+     }
+    }
+   },
+   "notes": "Same BLEU, 1.73x (d256) / 1.46x (d384) less wall time for 10k steps, 1.99x / 1.57x to BLEU 20, per step 1.39x / 1.28x, memory -24% / -17%. torch.compile ~2.5 min before its first 1000 steps."
   }
  ]
 }

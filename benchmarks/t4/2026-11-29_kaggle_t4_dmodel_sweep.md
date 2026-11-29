@@ -39,3 +39,5 @@ pair, most at d384.
 
 For the showcase run: d_model 256 (largest lead, a sensible size for 1M
 opus-100 pairs), with d_model 384 as the "bigger model" data point.
+
+![d_model sweep](2026-11-29_kaggle_t4_dmodel_sweep.png)

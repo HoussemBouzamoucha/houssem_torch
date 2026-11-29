@@ -148,8 +148,26 @@ work that our fusions remove is a larger share of the step. Both engines
 reach the same loss. houssem_torch ran at a lower GPU clock in every pair.
 Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_dmodel_sweep.md`.
 
-**Next:** a showcase run at d_model 256: wall time to a BLEU target,
-houssem_torch vs torch.compile.
+## Showcase: time to BLEU vs torch.compile (Kaggle T4 run 2026-11-29)
+
+opus-100 fr->en (933k pairs, at most 64 tokens), 10,000 steps, the same
+weights, batches and schedule, and the same card for both engines. Wall
+time includes setup and torch.compile. Both engines' BLEU comes from the
+same decoder.
+
+| d_model | engine | wall | ms/step | BLEU greedy / beam4 | training memory |
+|---:|---|---:|---:|---:|---:|
+| 256 | houssem_torch | **388 s** | 37.7 | 22.74 / 23.60 | 1.17 GB |
+| 256 | torch.compile | 673 s | 52.4 | 22.73 / 23.39 | 1.55 GB |
+| 384 | houssem_torch | **679 s** | 67.7 | 23.76 / 24.81 | 1.81 GB |
+| 384 | torch.compile | 992 s | 86.8 | 23.57 / 24.50 | 2.17 GB |
+
+Both engines reach the same quality. houssem_torch needs 1.73x / 1.46x less
+wall time for 10k steps, and is 1.99x / 1.57x faster to BLEU 20 (2.6x to
+BLEU 10, where torch.compile's ~2.5 min of compile weighs most). It is
+1.39x / 1.28x faster per step and uses 17-24% less memory. The result holds
+inside the fast path: sentences of at most 64 tokens and head size 64.
+Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_showcase_time_to_bleu.md`.
 
 ## Known limits
 
