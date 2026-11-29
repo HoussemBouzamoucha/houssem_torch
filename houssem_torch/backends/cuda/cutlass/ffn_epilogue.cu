@@ -4,8 +4,10 @@
 // ctypes from houssem_torch/backends/cuda/cutlass/__init__.py. All matrices
 // row-major fp16, accumulation in fp32, Turing tensor cores (sm_75).
 //
-//   ht_ffn_up_relu:   a   = relu(h · W_up + bias)               (M x N)
-//                     h: (M, K), W_up: (K, N) row-major, bias: (N,)
+//   ht_ffn_up_relu:   a   = dropout_p(relu(h · W_up + bias))    (M x N)
+//                     h: (M, K), W_up: (K, N) row-major, bias: (N,),
+//                     dropout seed read from device memory (see
+//                     EpiBiasReluDrop), p = 0: no dropout.
 //                     The bias is the C operand with row stride 0
 //                     (broadcast over rows), as in CUTLASS example 12.
 //   ht_ffn_dgrad_relu: g_u = (g_y · W_downᵀ) ⊙ [a != 0] · scale  (M x N)
@@ -34,10 +36,89 @@ using Row = cutlass::layout::RowMajor;
 using Col = cutlass::layout::ColumnMajor;
 constexpr int kVec = 128 / cutlass::sizeof_bits<half>::value;   // 8
 
-// relu(alpha * acc + C), C = the bias broadcast over rows (no beta).
-using EpiRelu = cutlass::epilogue::thread::LinearCombinationRelu<
-    half, kVec, float, float,
-    cutlass::epilogue::thread::ScaleType::NoBetaScaling>;
+__device__ __forceinline__ unsigned mix32(unsigned h) {  // = kernels.cu
+  h ^= h >> 16; h *= 0x85EBCA6Bu;
+  h ^= h >> 13; h *= 0xC2B2AE35u;
+  h ^= h >> 16;
+  return h;
+}
+
+// dropout(relu(acc + C)), C = the bias broadcast over rows.
+//
+// The functor sees no element coordinates, so each element's dropout draw
+// hashes (seed, block, thread, the thread's call count, lane): unique per
+// element of one launch, the same for the same seed and launch shape. The
+// backward pass never regenerates the mask (it reads a != 0), so it does
+// not need to be the index hash the other kernels use. The seed is read
+// from device memory (null: 0), so a recorded graph picks up new seeds.
+class EpiBiasReluDrop
+    : public cutlass::epilogue::thread::LinearCombination<
+          half, kVec, float, float,
+          cutlass::epilogue::thread::ScaleType::NoBetaScaling> {
+ public:
+  using Base = cutlass::epilogue::thread::LinearCombination<
+      half, kVec, float, float,
+      cutlass::epilogue::thread::ScaleType::NoBetaScaling>;
+  using FragmentOutput = typename Base::FragmentOutput;
+  using FragmentAccumulator = typename Base::FragmentAccumulator;
+  using FragmentSrc = cutlass::Array<half, kVec>;
+  static int const kCount = kVec;
+
+  struct Params {
+    const unsigned *seedp;
+    float p;
+    CUTLASS_HOST_DEVICE Params() : seedp(nullptr), p(0.f) {}
+    CUTLASS_HOST_DEVICE Params(const unsigned *s, float p_) : seedp(s), p(p_) {}
+  };
+
+  CUTLASS_HOST_DEVICE
+  explicit EpiBiasReluDrop(Params const &params)
+      : Base(typename Base::Params(1.0f)), p_(params.p), calls_(0) {
+#ifdef __CUDA_ARCH__
+    unsigned seed = params.seedp ? *params.seedp : 0u;
+    seed_mix_ = mix32(seed);
+    unsigned block = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+    base_ = (block * blockDim.x + threadIdx.x) * 64u;
+#else
+    seed_mix_ = 0u;
+    base_ = 0u;
+#endif
+    inv_keep_ = p_ > 0.f ? 1.f / (1.f - p_) : 1.f;
+  }
+
+  CUTLASS_HOST_DEVICE
+  bool is_source_needed() const { return true; }
+
+  CUTLASS_HOST_DEVICE
+  FragmentOutput operator()(FragmentAccumulator const &acc,
+                            FragmentSrc const &src) const {
+    FragmentOutput out;
+    unsigned key = (base_ + calls_++) * kCount;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < kCount; ++i) {
+      float v = fmaxf(float(acc[i]) + float(src[i]), 0.f);
+      if (p_ > 0.f) {
+        unsigned r = mix32((key + i) * 0x9E3779B9u ^ seed_mix_);
+        float u = (r >> 8) * (1.0f / 16777216.0f);
+        v = u >= p_ ? v * inv_keep_ : 0.f;
+      }
+      out[i] = half(v);
+    }
+    return out;
+  }
+
+  CUTLASS_HOST_DEVICE
+  FragmentOutput operator()(FragmentAccumulator const &acc) const {
+    FragmentSrc zero;
+    zero.clear();
+    return (*this)(acc, zero);
+  }
+
+ private:
+  float p_, inv_keep_;
+  unsigned seed_mix_, base_;
+  mutable unsigned calls_;
+};
 
 // out = src != 0 ? alpha * acc : 0, with src the saved activation.
 class EpiDReluMask
@@ -110,12 +191,13 @@ int run(typename Op::Arguments const &args, cudaStream_t stream) {
 
 template <class TB>
 int up_relu(const void *h, const void *w, const void *bias, void *out, int M,
-            int N, int K, cudaStream_t stream) {
-  using Op = Gemm<Row, EpiRelu, TB>;
+            int N, int K, const unsigned *seedp, float p, cudaStream_t stream) {
+  using Op = Gemm<Row, EpiBiasReluDrop, TB>;
   typename Op::Arguments args(
       {M, N, K}, {static_cast<const half *>(h), K},
       {static_cast<const half *>(w), N}, {static_cast<const half *>(bias), 0},
-      {static_cast<half *>(out), N}, {1.0f});
+      {static_cast<half *>(out), N},
+      typename EpiBiasReluDrop::Params(seedp, p));
   return run<Op>(args, stream);
 }
 
@@ -134,15 +216,17 @@ int dgrad_relu(const void *gy, const void *w, const void *aux, void *out,
 
 extern "C" {
 
-int ht_cutlass_version() { return 1; }
+int ht_cutlass_version() { return 2; }
 
 int ht_ffn_up_relu(const void *h, const void *w, const void *bias, void *out,
-                   int M, int N, int K, int tile, void *stream) {
+                   int M, int N, int K, const void *seedp, float p, int tile,
+                   void *stream) {
   auto s = static_cast<cudaStream_t>(stream);
+  auto sp = static_cast<const unsigned *>(seedp);
   switch (tile) {
-    case 0: return up_relu<TB0>(h, w, bias, out, M, N, K, s);
-    case 1: return up_relu<TB1>(h, w, bias, out, M, N, K, s);
-    case 2: return up_relu<TB2>(h, w, bias, out, M, N, K, s);
+    case 0: return up_relu<TB0>(h, w, bias, out, M, N, K, sp, p, s);
+    case 1: return up_relu<TB1>(h, w, bias, out, M, N, K, sp, p, s);
+    case 2: return up_relu<TB2>(h, w, bias, out, M, N, K, sp, p, s);
     default: return 1;
   }
 }

@@ -496,6 +496,37 @@ extern "C" __global__ void act_bwd(
         for (int e = 0; e < EVW; ++e) atomicAdd(dbias + c + e, part[e]);
     }
 }
+
+// ReLU backward from the saved activation (the CUTLASS forward keeps no
+// pre-activation): g *= [a != 0] * scale, scale = 1/(1-p). a is zero
+// exactly where ReLU or dropout zeroed it. Sums the bias gradient like
+// act_bwd.
+extern "C" __global__ void relu_mask_bwd(
+        T* __restrict__ g, const T* __restrict__ a, float* __restrict__ dbias,
+        int rows, int cols, int rpb, float scale) {
+    int c = threadIdx.x * EVW;
+    if (c >= cols) return;
+    float part[EVW];
+#pragma unroll
+    for (int e = 0; e < EVW; ++e) part[e] = 0.f;
+    int r1 = min(rows, (blockIdx.x + 1) * rpb);
+    for (int r = blockIdx.x * rpb; r < r1; ++r) {
+        size_t i = (size_t)r * cols + c;
+        float gg[EVW], aa[EVW];
+        load_vec<EVW>(g + i, gg);
+        load_vec<EVW>(a + i, aa);
+#pragma unroll
+        for (int e = 0; e < EVW; ++e) {
+            gg[e] = roundT(aa[e] != 0.f ? gg[e] * scale : 0.f);
+            part[e] += gg[e];
+        }
+        store_vec<EVW>(g + i, gg);
+    }
+    if (dbias) {
+#pragma unroll
+        for (int e = 0; e < EVW; ++e) atomicAdd(dbias + c + e, part[e]);
+    }
+}
 #endif  // ACT && EVW
 
 // ---------------------------------------------------------------------------

@@ -174,6 +174,16 @@ class TrainStep:
                   the kernels from device memory in both modes, so a graph
                   step computes the same as an eager one. Evaluation and
                   `train=False` calls always run eagerly.
+    cutlass_ffn:  FFN up-projection through CUTLASS GEMMs with fused
+                  epilogues (fp16, ReLU only; builds the library with nvcc
+                  the first time, see backends/cuda/cutlass). Forward:
+                  bias + ReLU + dropout in the multiply, and no
+                  pre-activation is stored. Backward: the ReLU derivative
+                  and dropout mask come from the saved activation (a != 0),
+                  through CUTLASS or cuBLAS + a mask kernel, whichever is
+                  faster for the shape (timed at startup, like the tile).
+                  Dropout masks differ from the eager kernels' (same
+                  distribution). None: on if HT_CUTLASS_FFN is "1".
 
     `with_shape` builds another step for a different batch shape that
     trains the same parameters (see `BucketedTrainStep`).
@@ -188,6 +198,7 @@ class TrainStep:
                  fused_attention: bool = True, tune_gemms: bool = False,
                  fused_epilogues: bool | str = False,
                  cuda_graphs: bool | None = None,
+                 cutlass_ffn: bool | None = None,
                  _shared: TrainStep | None = None,
                  _arena: drv.Arena | None = None):
         if not drv.is_available():
@@ -206,6 +217,19 @@ class TrainStep:
         if cuda_graphs is None:
             cuda_graphs = os.environ.get("HT_CUDA_GRAPH", "") == "1"
         cuda_graphs = bool(cuda_graphs)
+        if cutlass_ffn is None:
+            cutlass_ffn = os.environ.get("HT_CUTLASS_FFN", "") == "1"
+        cutlass_ffn = bool(cutlass_ffn)
+        if cutlass_ffn:
+            if precision != "fp16" or cfg.activation != "relu":
+                raise ValueError("cutlass_ffn needs precision='fp16' and "
+                                 "activation='relu'")
+            if cfg.d_ff % 8 or cfg.d_model % 8:
+                raise ValueError("cutlass_ffn needs d_model and d_ff "
+                                 "divisible by 8")
+            if fused_epilogues:
+                raise ValueError("cutlass_ffn and fused_epilogues both "
+                                 "replace the FFN backward: pick one")
         self._model = model
         self._options = dict(precision=precision, betas=betas, eps=eps,
                              weight_decay=weight_decay,
@@ -215,8 +239,15 @@ class TrainStep:
                              fused_attention=fused_attention,
                              tune_gemms=tune_gemms,
                              fused_epilogues=fused_epilogues,
-                             cuda_graphs=cuda_graphs)
+                             cuda_graphs=cuda_graphs,
+                             cutlass_ffn=cutlass_ffn)
         self.cuda_graphs = cuda_graphs
+        self.cutlass_ffn = cutlass_ffn
+        self._ct = None
+        if cutlass_ffn:
+            from houssem_torch.backends.cuda import cutlass as ct
+            ct.ensure()
+            self._ct = ct
         self._graphs: dict = {}       # call kind -> drv.Graph
         self._ran: set = set()        # call kinds that ran once eagerly
         self.cfg = cfg
@@ -264,6 +295,9 @@ class TrainStep:
         self._build_plan()
         if self.lt_ffn:
             self.lt_ffn = self._probe_lt_ffn(self.lt_ffn)
+        self.cutlass_plan: dict = {}    # stack -> (forward tile, backward way)
+        if self.cutlass_ffn:
+            self._plan_cutlass()
 
         if _shared is None:
             self.scalars = drv.zeros(_N_SCALARS, np.float32)
@@ -374,6 +408,8 @@ class TrainStep:
         self.evw = evw
         self.k_bias_act = self._kernel("bias_act_fwd", ACT=act, EVW=evw)
         self.k_act_bwd = self._kernel("act_bwd", ACT=act, EVW=evw)
+        if self.cutlass_ffn:
+            self.k_mask_bwd = self._kernel("relu_mask_bwd", ACT=act, EVW=evw)
         # FFN backward through cuBLASLt (ReLU gradient, dropout mask and bias
         # gradient fused into the g_y·W_downᵀ multiply): fp16 ReLU only.
         ok = (half and act == 0 and evw == 8 and cfg.d_ff % 128 == 0
@@ -525,9 +561,60 @@ class TrainStep:
                             P=z(BH, L, S), Pd=z(BH, L, S), ctx=z(st.M, d))
         else:
             dff = self.cfg.d_ff
-            sub.bufs.update(u=z(st.M, dff), a=z(st.M, dff))
+            if self.cutlass_ffn:      # ReLU backward reads a: no u needed
+                sub.bufs.update(a=z(st.M, dff))
+            else:
+                sub.bufs.update(u=z(st.M, dff), a=z(st.M, dff))
             if self.lt_ffn:
                 sub.bufs["mask"] = self._act(st.M * dff // 32, np.int32)
+
+    def _plan_cutlass(self):
+        """Per stack shape, time the CUTLASS forward tiles and the backward
+        ways (CUTLASS tiles, or cuBLAS + relu_mask_bwd) and keep the
+        fastest (choices are shared process-wide per multiply shape). The
+        gradient buffers are scratch here, so zero them afterwards."""
+        ct, W = self._ct, self.W
+        d, dff = self.d, self.cfg.d_ff
+        p = float(self.cfg.ffn_dropout_rate)
+        for st in (self.enc, self.dec):
+            sub = next((s for s in st.subs if s.kind == "ffn"), None)
+            if sub is None:
+                continue
+            M, pre, a = st.M, sub.prefix, sub.bufs["a"]
+            h, g_y = st.h[0], st.h[1]
+            seed = self._seed(sub.inner_seed)
+            w_up, b_up = W[f"{pre}.up.weight"], W[f"{pre}.up.bias"]
+
+            def fwd(tile):
+                ct.ffn_up_relu(h, w_up, b_up, a, seed=seed, p=p, tile=tile)
+            tile = ct.pick(("up_relu", M, dff, d),
+                           {t: (lambda t=t: fwd(t)) for t in ct.TILES})
+            fwd(tile)                      # a realistic mask for the backward
+            g_a = self._buf(f"{st.name}.ga", (M, dff))
+            ways = {"cublas": lambda: self._ffn_bwd_ct(st, sub, g_y, g_a,
+                                                       "cublas", p)}
+            for t in ct.TILES:
+                ways[t] = lambda t=t: self._ffn_bwd_ct(st, sub, g_y, g_a, t, p)
+            how = ct.pick(("dgrad_relu", M, dff, d), ways)
+            self.cutlass_plan[st.name] = (tile, how)
+        drv.synchronize()
+        self.grad.fill_(0.0)
+
+    def _ffn_bwd_ct(self, st, sub, g_y, g_a, how, p):
+        """g_a = (g_y·W_downᵀ) ⊙ [a != 0] / (1-p), and the up-projection's
+        bias gradient, the CUTLASS-forward way (`how`: a CUTLASS tile or
+        "cublas")."""
+        W, G, M, pre = self.W, self.G, st.M, sub.prefix
+        a, scale = sub.bufs["a"], 1.0 / (1.0 - p)
+        w_down, g_bias = W[f"{pre}.down.weight"], G[f"{pre}.up.bias"]
+        if how == "cublas":
+            drv.gemm(g_y, w_down, g_a, trans_b=True)
+            blocks, threads, rpb = self._ffn_grid(M, self.cfg.d_ff)
+            self.k_mask_bwd(blocks, threads, g_a, a, g_bias, M, self.cfg.d_ff,
+                            rpb, scale)
+        else:
+            self._ct.ffn_dgrad_relu(g_y, w_down, a, g_a, scale=scale, tile=how)
+            self._colsum(g_a, g_bias, M)
 
     def _probe_lt_ffn(self, mode):
         """Plan (and time) the fused FFN-backward multiplies once per stack
@@ -677,6 +764,14 @@ class TrainStep:
         h, L, M, pre = st.h[k], st.L, st.M, sub.prefix
         y = self._buf(f"{st.name}.y", (M, d))
         alpha = 1.0 / math.sqrt(dk)
+        if sub.kind == "ffn" and self.cutlass_ffn:
+            a = sub.bufs["a"]
+            self._ct.ffn_up_relu(h, W[f"{pre}.up.weight"], W[f"{pre}.up.bias"],
+                                 a, seed=self._seed(sub.inner_seed),
+                                 p=self._p_ffn,
+                                 tile=self.cutlass_plan[st.name][0])
+            drv.gemm(a, W[f"{pre}.down.weight"], y)
+            return y
         if sub.kind == "ffn":
             u, a = sub.bufs["u"], sub.bufs["a"]
             drv.gemm(h, W[f"{pre}.up.weight"], u)
@@ -871,7 +966,12 @@ class TrainStep:
             dff = self.cfg.d_ff
             drv.gemm(sub.bufs["a"], g_y, G[f"{pre}.down.weight"], trans_a=True,
                      beta=1.0)
-            if self.lt_ffn:
+            if self.cutlass_ffn:
+                g_a = self._buf(f"{st.name}.ga", (M, dff))
+                self._ffn_bwd_ct(st, sub, g_y, g_a, self.cutlass_plan[st.name][1],
+                                 self._p_ffn)
+                drv.gemm(h, g_a, G[f"{pre}.up.weight"], trans_a=True, beta=1.0)
+            elif self.lt_ffn:
                 g_a = self._ffn_bwd_lt(st, sub, g_y, h, self.lt_ffn)
             else:
                 g_a = self._buf(f"{st.name}.ga", (M, dff))

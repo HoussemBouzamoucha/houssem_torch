@@ -83,3 +83,143 @@ def test_runs_inside_graph_capture(ct):
         g.launch()
     stream.synchronize()
     np.testing.assert_array_equal(graphed.numpy(), eager.numpy())
+
+
+# ---------------------------------------------------------------------------
+# Dropout in the forward epilogue
+# ---------------------------------------------------------------------------
+
+def seed_buf(value):
+    return drv.from_numpy(np.array([value], np.uint32).view(np.int32))
+
+
+def up(ct, h, w, bias, seed, p, tile=0):
+    out = drv.zeros((h.shape[0], w.shape[1]), np.float16)
+    ct.ffn_up_relu(h, w, bias, out, seed=seed, p=p, tile=tile)
+    return out.numpy().astype(np.float32)
+
+
+@pytest.mark.parametrize("tile", [0, 1, 2])
+def test_up_relu_dropout(ct, tile):
+    rng = np.random.default_rng(7)
+    M, K, N, p = 384, 64, 512, 0.25
+    h = drv.from_numpy(rand(rng, M, K))
+    w = drv.from_numpy(rand(rng, K, N, scale=0.2))
+    bias = drv.from_numpy(rand(rng, N))
+    ref = up(ct, h, w, bias, None, 0.0, tile)
+    s1, s2 = seed_buf(123), seed_buf(456)
+    a = up(ct, h, w, bias, s1, p, tile)
+    pos = ref > 1e-2
+    kept = a[pos] != 0
+    assert abs(kept.mean() - (1 - p)) < 0.02, kept.mean()
+    np.testing.assert_allclose(a[pos][kept], ref[pos][kept] / (1 - p),
+                               rtol=2e-3, atol=2e-3)
+    assert np.all(a[ref == 0] == 0)
+    np.testing.assert_array_equal(up(ct, h, w, bias, s1, p, tile), a)
+    b = up(ct, h, w, bias, s2, p, tile)
+    assert ((a != 0) != (b != 0)).mean() > 0.1      # another seed, other mask
+    # Neighbouring draws are independent (a bad hash key would repeat the
+    # mask across lanes, threads or rows): P(both kept) = (1-p)^2.
+    keep = a != 0
+    for di, dj in ((0, 1), (0, 8), (1, 0), (8, 0), (0, 128), (128, 0)):
+        both = pos[: M - di, : N - dj] & pos[di:, dj:]
+        k2 = keep[: M - di, : N - dj] & keep[di:, dj:]
+        assert abs(k2[both].mean() - (1 - p) ** 2) < 0.03, (di, dj)
+
+
+def test_dropout_seed_is_read_at_run_time(ct):
+    """The seed comes from device memory: a recorded graph replays with the
+    seed the buffer holds at launch."""
+    rng = np.random.default_rng(8)
+    M, K, N, p = 256, 64, 256, 0.5
+    h = drv.from_numpy(rand(rng, M, K))
+    w = drv.from_numpy(rand(rng, K, N, scale=0.2))
+    bias = drv.from_numpy(np.abs(rand(rng, N)) + np.float16(1.0))  # all > 0
+    seed = seed_buf(1)
+    out = drv.zeros((M, N), np.float16)
+    stream = drv.Stream(non_blocking=False)
+    g = drv.capture(stream, lambda: ct.ffn_up_relu(h, w, bias, out, seed=seed,
+                                                   p=p))
+    masks = []
+    for value in (1, 2, 1):
+        seed.copy_from(np.array([value], np.uint32).view(np.int32))
+        with stream:
+            g.launch()
+        stream.synchronize()
+        masks.append(out.numpy() != 0)
+    np.testing.assert_array_equal(masks[0], masks[2])
+    assert (masks[0] != masks[1]).mean() > 0.3
+
+
+# ---------------------------------------------------------------------------
+# In the TrainStep
+# ---------------------------------------------------------------------------
+
+def test_train_step_matches_plain_without_dropout(ct):
+    from tests.test_cuda_train_step import (assert_grads_close, batch, build,
+                                            small_config)
+    cfg = small_config(d_ff=96)
+    _, plain = build(cfg, precision="fp16")
+    _, fused = build(cfg, precision="fp16", cutlass_ffn=True)
+    assert set(fused.cutlass_plan) == {"enc", "dec"}
+    assert all("u" not in s.bufs for st in (fused.enc, fused.dec)
+               for s in st.subs)
+    assert not fused.grad.numpy().any()             # planning left nothing
+    b = batch(cfg)
+    plain.forward_backward(*b)
+    fused.forward_backward(*b)
+    assert fused.last_loss() == pytest.approx(plain.last_loss(), rel=2e-3)
+    assert_grads_close(fused.gradients(), plain.gradients(), 2e-2)
+
+
+def test_train_step_dropout_gradients_match_finite_differences(ct):
+    """Dropout on: the gradient must be the derivative of the step's own
+    loss under the same masks (the forward mask is a hash of the seed, the
+    backward reads it back from a != 0)."""
+    from tests.test_cuda_train_step import batch, build, small_config
+    cfg = small_config(d_ff=96, dropout=0.2)
+    _, step = build(cfg, precision="fp16", cutlass_ffn=True,
+                    init_scale=1.0)
+
+    def loss_at(flat):
+        step.master.copy_from(flat)
+        step.work.copy_from(flat)
+        step._rng = np.random.default_rng(123)
+        step.forward_backward(*batch(cfg))
+        return step.last_loss()
+
+    p0 = step.master.numpy()
+    loss_at(p0)
+    g = step.grad.numpy() / float(step.scalars[0:1].numpy()[0])
+    assert np.isfinite(g).all() and np.abs(g).max() > 0
+    rng = np.random.default_rng(1)
+    for _ in range(3):
+        v = rng.standard_normal(p0.shape).astype(np.float32)
+        v /= np.linalg.norm(v)
+        eps = 5e-2
+        fd = (loss_at(p0 + eps * v) - loss_at(p0 - eps * v)) / (2 * eps)
+        assert fd == pytest.approx(float(g @ v), rel=1e-1, abs=2e-3)
+
+
+def test_train_step_with_graphs_matches_eager(ct):
+    from tests.test_cuda_train_step import batch, build, small_config
+    cfg = small_config(d_ff=96, dropout=0.1, attention_bias=False)
+    data = [batch(cfg, s) for s in range(6)]
+    _, eager = build(cfg, precision="fp16", cutlass_ffn=True)
+    _, graph = build(cfg, precision="fp16", cutlass_ffn=True, cuda_graphs=True)
+    first = eager.evaluate(*data[0])
+    for b in data * 3:
+        eager(*b, lr=3e-3)
+        graph(*b, lr=3e-3)
+        assert graph.last_loss() == pytest.approx(eager.last_loss(), rel=1e-2)
+    assert ("fb", False) in graph._graphs
+    assert eager.evaluate(*data[0]) < first
+
+
+def test_cutlass_ffn_rejects_unsupported(ct):
+    from tests.test_cuda_train_step import build, small_config
+    with pytest.raises(ValueError):
+        build(small_config(), precision="fp32", cutlass_ffn=True)
+    with pytest.raises(ValueError):
+        build(small_config(activation="gelu"), precision="fp16",
+              cutlass_ffn=True)

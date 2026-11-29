@@ -30,6 +30,7 @@ CUTLASS_TAG = "v3.5.1"
 CUTLASS_URL = "https://github.com/NVIDIA/cutlass.git"
 _SOURCE = Path(__file__).with_name("ffn_epilogue.cu")
 TILES = {0: "128x128x32", 1: "128x256x32", 2: "256x128x32"}
+_VERSION = 2            # ht_cutlass_version() of the current source
 
 _lib = None
 _error: str | None = None
@@ -106,12 +107,22 @@ def load(path: str | os.PathLike | None = None):
     path = path or os.environ.get("HT_CUTLASS_LIB") or library_path()
     lib = c.CDLL(str(path))
     vp, i, f = c.c_void_p, c.c_int, c.c_float
-    lib.ht_ffn_up_relu.argtypes = [vp, vp, vp, vp, i, i, i, i, vp]
+    lib.ht_ffn_up_relu.argtypes = [vp, vp, vp, vp, i, i, i, vp, f, i, vp]
     lib.ht_ffn_dgrad_relu.argtypes = [vp, vp, vp, vp, i, i, i, f, i, vp]
     for fn in (lib.ht_ffn_up_relu, lib.ht_ffn_dgrad_relu, lib.ht_cutlass_version):
         fn.restype = i
+    if lib.ht_cutlass_version() != _VERSION:
+        raise OSError(f"{path} is an old build (version "
+                      f"{lib.ht_cutlass_version()}, want {_VERSION})")
     _lib, _error = lib, None
     return lib
+
+
+def ensure() -> None:
+    """Load the library, building it first if it is not cached."""
+    if not available():
+        build()
+        load()
 
 
 def available() -> bool:
@@ -141,8 +152,21 @@ def _half2d(b, name):
         raise ValueError(f"{name} must be a 2-D fp16 buffer, got {b}")
 
 
-def ffn_up_relu(h, w, bias, out, tile: int = 0) -> None:
-    """out (M, N) = relu(h (M, K) · w (K, N) + bias (N,)), fp16."""
+def _addr(x):
+    """A device address argument: a Buffer, an address (drv.ptr) or None."""
+    if x is None:
+        return None
+    return x.ptr if isinstance(x, drv.Buffer) else int(x)
+
+
+def ffn_up_relu(h, w, bias, out, *, seed=None, p: float = 0.0,
+                tile: int = 0) -> None:
+    """out (M, N) = dropout_p(relu(h (M, K) · w (K, N) + bias (N,))), fp16.
+
+    seed: device address of a uint32 dropout seed (a Buffer or drv.ptr;
+    None reads as 0). The mask is a hash of the seed and each element's
+    place in the launch: the backward pass must use out != 0, not
+    regenerate it."""
     for b, n in ((h, "h"), (w, "w"), (out, "out")):
         _half2d(b, n)
     M, K = h.shape
@@ -152,7 +176,8 @@ def ffn_up_relu(h, w, bias, out, tile: int = 0) -> None:
                          f"{bias.shape}, out {out.shape}")
     with drv._Timed("cutlass_up_relu", 2.0 * M * N * K, f"{M}x{N}x{K}"):
         _check(load().ht_ffn_up_relu(h.ptr, w.ptr, bias.ptr, out.ptr, M, N, K,
-                                     int(tile), drv._current_stream_ptr()),
+                                     _addr(seed), float(p), int(tile),
+                                     drv._current_stream_ptr()),
                "ffn_up_relu")
 
 
@@ -172,3 +197,40 @@ def ffn_dgrad_relu(g_y, w_down, a, out, scale: float = 1.0,
                                         M, N, K, float(scale), int(tile),
                                         drv._current_stream_ptr()),
                "ffn_dgrad_relu")
+
+
+# ---------------------------------------------------------------------------
+# Choosing the fastest variant per shape, once per process
+# ---------------------------------------------------------------------------
+
+_CHOICES: dict = {}     # key -> chosen name
+_TIMES: dict = {}       # key -> {name: us}
+
+
+def pick(key, candidates: dict, reps: int = 10, rounds: int = 3):
+    """The fastest of `candidates` ({name: fn queuing one run}) for `key`,
+    timed on the GPU the first time a key is seen (waits), then cached.
+    Each round times every candidate once; a candidate's time is its best
+    round (clocks drift on the T4, so alternate rather than time in blocks).
+    """
+    if key in _CHOICES:
+        return _CHOICES[key]
+    for fn in candidates.values():
+        fn()
+    drv.synchronize()
+    best = {name: float("inf") for name in candidates}
+    for _ in range(rounds):
+        for name, fn in candidates.items():
+            t = drv.Timer()
+            t.start()
+            for _ in range(reps):
+                fn()
+            best[name] = min(best[name], t.stop() * 1e3 / reps)
+    choice = min(best, key=best.get)
+    _CHOICES[key], _TIMES[key] = choice, {k: round(v, 1) for k, v in best.items()}
+    return choice
+
+
+def choices() -> dict:
+    """{key: {"chosen": name, "us": {name: us}}} of every pick so far."""
+    return {k: {"chosen": c, "us": _TIMES[k]} for k, c in _CHOICES.items()}
