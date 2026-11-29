@@ -38,8 +38,11 @@ Greedy BLEU every 1,000 steps (houssem / torch):
 - d256: 0.71/0.52, 4.89/4.37, 12.87/12.37, 16.55/16.53, 18.49/18.10,
   20.18/19.99, 20.66/20.86, 21.61/21.76, 21.74/21.99, 22.74/22.73
 - d384: 0.70/0.88, 5.44/5.40, 13.48/13.75, 17.22/17.30, 19.02/19.50,
-  21.01/20.96, 21.33/21.16, (8000 not in the pasted log)/22.16, 22.82/22.94,
-  23.76/23.57
+  21.01/20.96, 21.33/21.16, ~22.3/22.16, 22.82/22.94, 23.76/23.57
+  (houssem's step-8000 log line was dropped from the notebook output; the
+  evaluation ran, and the chart shows ~22.3)
+
+![BLEU vs wall time](2026-11-29_kaggle_t4_showcase_time_to_bleu.png)
 
 ## Reading
 
