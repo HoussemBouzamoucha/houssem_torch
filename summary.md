@@ -116,8 +116,22 @@ count. Estimated gain at 64x64x64: about 1.9 ms per step (~2.5%), plus
 200 MB less activation memory, because the pre-activation `u` is no longer
 stored. Write-up: `benchmarks/t4/2026-11-29_kaggle_t4_cutlass_ffn.md`.
 
-**Next:** dropout in the forward epilogue, tile choice at startup, then
-wire the kernels into the TrainStep behind a flag.
+**Step 2 (whole TrainStep, Kaggle T4 run 2026-11-29):** added
+`TrainStep(cutlass_ffn=True)` / `HT_CUTLASS_FFN=1`, with dropout in the
+forward epilogue and the tile chosen at startup. 62/62 GPU tests pass.
+
+| B x S x T | plain ms | cutlass ms | speedup | memory GB |
+|---|---:|---:|---:|---:|
+| 32x32x32 | 27.13 | 26.58 | 1.021x | 1.25 -> 1.20 |
+| 64x64x64 | 80.95 | 81.08 | 0.998x | 2.19 -> 1.99 |
+| 128x64x64 | 159.24 | 163.93 | 0.971x | 3.42 -> 3.02 |
+
+The micro-benchmark's gain does not carry over to the whole step. The
+cause has not been profiled. The flag stays **off by default**, but it is
+useful when memory is the limit. Write-up:
+`benchmarks/t4/2026-11-29_kaggle_t4_cutlass_step.md`.
+
+**Next:** GPU checkpoint/resume.
 
 ## Known limits
 

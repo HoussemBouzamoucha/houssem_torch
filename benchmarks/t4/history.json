@@ -1284,6 +1284,47 @@
    },
    "tests": "44/44 (cutlass, graphs, train_step)",
    "notes": "Forward bias+ReLU fused 1.3-1.6x (no dropout in the epilogue yet). Backward ReLU/dropout mask only wins at small M (1.43x at 1024, ~1.0x at 4096+). Best tile depends on M. Not in the TrainStep yet."
+  },
+  {
+   "date": "2026-11-29",
+   "commit": "b60897d",
+   "branch": "gpu/cutlass",
+   "script": "benchmarks/step_modes_bench.py",
+   "kind": "whole TrainStep: plain vs cutlass_ffn vs cutlass_ffn + CUDA graphs",
+   "precision": "fp16",
+   "steps": "5 rounds x 20",
+   "ms_per_step": {
+    "32x32x32": {
+     "plain": 27.13,
+     "cutlass": 26.58,
+     "cutlass_graphs": 26.61,
+     "gb_plain": 1.25,
+     "gb_cutlass": 1.2
+    },
+    "64x32x32": {
+     "plain": 43.81,
+     "cutlass": 43.12,
+     "cutlass_graphs": 43.29,
+     "gb_plain": 1.57,
+     "gb_cutlass": 1.47
+    },
+    "64x64x64": {
+     "plain": 80.95,
+     "cutlass": 81.08,
+     "cutlass_graphs": 81.79,
+     "gb_plain": 2.19,
+     "gb_cutlass": 1.99
+    },
+    "128x64x64": {
+     "plain": 159.24,
+     "cutlass": 163.93,
+     "cutlass_graphs": 171.06,
+     "gb_plain": 3.42,
+     "gb_cutlass": 3.02
+    }
+   },
+   "tests": "62/62 GPU tests passed",
+   "notes": "Micro-benchmark gain does not carry over: 1.02x at 32x32x32, 1.00x at 64x64x64, 0.97x at 128x64x64; memory -4..-12%. Kept off by default (HT_CUTLASS_FFN=1). Cause not profiled."
   }
  ]
 }
