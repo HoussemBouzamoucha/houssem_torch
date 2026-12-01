@@ -16,7 +16,8 @@ pytestmark = pytest.mark.skipif(not driver.is_available(),
                                 reason="needs CuPy and a CUDA GPU")
 
 from houssem_torch.backends.cuda.train_step import (  # noqa: E402
-    _SOURCE, _ATT_BWD_WARPS, _ATT_WARPS, _pad16, attn_smem)
+    _SOURCE, _ATT_BWD_WARPS, _ATT_WARPS, _pad16, attn_smem, flash_config,
+    flash_smem)
 
 MASK_VALUE = -1e9
 PAD = 0
@@ -96,10 +97,8 @@ CASES = {
 VARIANTS = sorted({(4, 1), (8, 1), (16, 1), (_ATT_BWD_WARPS, 0)})
 
 
-@pytest.mark.parametrize("nwb,qreg", VARIANTS)
-@pytest.mark.parametrize("case", CASES)
-def test_fused_attention_matches_reference(case, nwb, qreg):
-    B, H, LQ, LK, DK, causal, p, with_bias = CASES[case]
+def make_case(B, H, LQ, LK, DK, causal, p, with_bias):
+    """Inputs on the device (kernel argument lists) and the reference."""
     d = H * DK
     rng = np.random.default_rng(0)
     f16 = lambda a: a.astype(np.float16)  # noqa: E731
@@ -123,50 +122,38 @@ def test_fused_attention_matches_reference(case, nwb, qreg):
     vf = f16(with_b(kvbuf[:, d:], None if bias_kv is None else bias_kv[d:]))
     alpha = 1.0 / math.sqrt(DK)
     seed = 1234
-    o, lse, dq, dk, dv = reference(
+    ref = reference(
         heads(qf, B, LQ, H, DK), heads(kf.astype(np.float64), B, LK, H, DK),
         heads(vf.astype(np.float64), B, LK, H, DK), kid, causal, p, seed,
         heads(dout.astype(np.float64), B, LQ, H, DK), alpha)
 
-    defs = dict(USE_HALF=1, ATT=1, AQ=LQ, AK=LK, AQP=_pad16(LQ), AKP=_pad16(LK),
-                DK=DK, CAUSAL=causal, NW=_ATT_WARPS, NWB=nwb, QREG=qreg)
-    kf_, kb_ = (driver.compile_kernel(_SOURCE, n, defs)
-                for n in ("attn_fwd", "attn_bwd"))
-    fwd_smem, bwd_smem, _ = attn_smem(LQ, LK, DK, qreg)
-    kf_.set_max_dynamic_shared(fwd_smem)
-    kb_.set_max_dynamic_shared(bwd_smem)
-
     gq, gkv = driver.from_numpy(qbuf), driver.from_numpy(kvbuf)
     gbq = driver.from_numpy(bias_q) if with_bias else None
     gbkv = driver.from_numpy(bias_kv) if with_bias else None
-    gkid = driver.from_numpy(kid)
-    out = driver.zeros((B * LQ, d), np.float16)
-    glse = driver.zeros(2 * B * H * LQ, np.float32)  # (row max, log sum)
     ptr = driver.ptr
-    qkv_args = [ptr(gq), d, ptr(gbq) if gbq else None,
-                ptr(gkv), 2 * d, ptr(gbkv) if gbkv else None,
-                ptr(gkv, d), 2 * d, ptr(gbkv, d) if gbkv else None]
-    kf_(B * H, 32 * _ATT_WARPS, *qkv_args, gkid, out, d, glse, H, PAD,
-        np.uint32(seed), p, alpha, shared_mem=fwd_smem)
+    dev = dict(
+        d=d, seed=seed, alpha=alpha, gkid=driver.from_numpy(kid),
+        gdout=driver.from_numpy(dout), keep=(gq, gkv, gbq, gbkv),
+        qkv_args=[ptr(gq), d, ptr(gbq) if gbq else None,
+                  ptr(gkv), 2 * d, ptr(gbkv) if gbkv else None,
+                  ptr(gkv, d), 2 * d, ptr(gbkv, d) if gbkv else None])
+    return dev, ref
+
+
+def check_forward(out, glse, ref, B, H, LQ):
+    o, lse = ref[0], ref[1]
     np.testing.assert_allclose(out.numpy().astype(np.float64), merged(o),
                                atol=2e-2, rtol=2e-2)
     stats = glse.numpy().astype(np.float64).reshape(B, H, LQ, 2)
     np.testing.assert_allclose(stats.sum(-1), lse, atol=2e-3, rtol=1e-4)
 
-    gdout = driver.from_numpy(dout)
-    dq_b = driver.zeros((B * LQ, d), np.float16)
-    dkv_b = driver.zeros((B * LK, 2 * d), np.float16)
-    dbq = driver.zeros(d) if with_bias else None
-    dbkv = driver.zeros(2 * d) if with_bias else None
-    kb_(B * H, 32 * nwb, *qkv_args, gkid, out, d, gdout, d, glse,
-        ptr(dq_b), d, ptr(dkv_b), 2 * d, ptr(dkv_b, d), 2 * d,
-        ptr(dbq) if dbq else None, ptr(dbkv) if dbkv else None,
-        ptr(dbkv, d) if dbkv else None,
-        H, PAD, np.uint32(seed), p, alpha, shared_mem=bwd_smem)
 
-    def close(got, ref, name):
-        scale = np.abs(ref).max() + 1e-6
-        np.testing.assert_allclose(got, ref, atol=2e-2 * scale, rtol=3e-2,
+def check_backward(dq_b, dkv_b, dbq, dbkv, ref, d, with_bias):
+    _, _, dq, dk, dv = ref
+
+    def close(got, want, name):
+        scale = np.abs(want).max() + 1e-6
+        np.testing.assert_allclose(got, want, atol=2e-2 * scale, rtol=3e-2,
                                    err_msg=name)
     close(dq_b.numpy().astype(np.float64), merged(dq), "dq")
     dkv = dkv_b.numpy().astype(np.float64)
@@ -180,3 +167,94 @@ def test_fused_attention_matches_reference(case, nwb, qreg):
         noise = np.abs(dbkv.numpy()[:d] - merged(dk).sum(0)).max()
         assert noise < 1e-2 * np.abs(merged(dk)).sum(0).max(), noise
         close(dbkv.numpy()[d:], merged(dv).sum(0), "dbias v")
+
+
+def grad_buffers(B, LQ, LK, d, with_bias):
+    dq_b = driver.zeros((B * LQ, d), np.float16)
+    dkv_b = driver.zeros((B * LK, 2 * d), np.float16)
+    dbq = driver.zeros(d) if with_bias else None
+    dbkv = driver.zeros(2 * d) if with_bias else None
+    return dq_b, dkv_b, dbq, dbkv
+
+
+@pytest.mark.parametrize("nwb,qreg", VARIANTS)
+@pytest.mark.parametrize("case", CASES)
+def test_fused_attention_matches_reference(case, nwb, qreg):
+    B, H, LQ, LK, DK, causal, p, with_bias = CASES[case]
+    dev, ref = make_case(*CASES[case])
+    d, seed, alpha, qkv_args = dev["d"], dev["seed"], dev["alpha"], dev["qkv_args"]
+
+    defs = dict(USE_HALF=1, ATT=1, AQ=LQ, AK=LK, AQP=_pad16(LQ), AKP=_pad16(LK),
+                DK=DK, CAUSAL=causal, NW=_ATT_WARPS, NWB=nwb, QREG=qreg)
+    kf_, kb_ = (driver.compile_kernel(_SOURCE, n, defs)
+                for n in ("attn_fwd", "attn_bwd"))
+    fwd_smem, bwd_smem, _ = attn_smem(LQ, LK, DK, qreg)
+    kf_.set_max_dynamic_shared(fwd_smem)
+    kb_.set_max_dynamic_shared(bwd_smem)
+
+    out = driver.zeros((B * LQ, d), np.float16)
+    glse = driver.zeros(2 * B * H * LQ, np.float32)  # (row max, log sum)
+    kf_(B * H, 32 * _ATT_WARPS, *qkv_args, dev["gkid"], out, d, glse, H, PAD,
+        np.uint32(seed), p, alpha, shared_mem=fwd_smem)
+    check_forward(out, glse, ref, B, H, LQ)
+
+    dq_b, dkv_b, dbq, dbkv = grad_buffers(B, LQ, LK, d, with_bias)
+    ptr = driver.ptr
+    kb_(B * H, 32 * nwb, *qkv_args, dev["gkid"], out, d, dev["gdout"], d, glse,
+        ptr(dq_b), d, ptr(dkv_b), 2 * d, ptr(dkv_b, d), 2 * d,
+        ptr(dbq) if dbq else None, ptr(dbkv) if dbkv else None,
+        ptr(dbkv, d) if dbkv else None,
+        H, PAD, np.uint32(seed), p, alpha, shared_mem=bwd_smem)
+    check_backward(dq_b, dkv_b, dbq, dbkv, ref, d, with_bias)
+
+
+# Streamed (flash) kernels: lengths past the whole-sequence kernels' reach,
+# head size 128, and tile sizes small enough to cross many tile edges.
+FLASH_CASES = {
+    #               B, H, LQ,  LK,  DK, causal, p,   bias
+    "short":       (3, 2, 16, 16, 16, 0, 0.0, True),
+    "base":        (2, 8, 64, 64, 64, 1, 0.1, True),
+    "long_self":   (2, 2, 100, 100, 64, 0, 0.1, True),
+    "long_causal": (2, 2, 150, 150, 64, 1, 0.1, False),
+    "dk128":       (2, 2, 64, 64, 128, 1, 0.1, True),
+    "dk128_cross": (2, 2, 37, 100, 128, 0, 0.15, True),
+}
+FLASH_TILES = {"default": None,
+               "small": dict(BK=16, NWF=2, NWK=2, BQ=16)}
+
+
+@pytest.mark.parametrize("tiles", FLASH_TILES)
+@pytest.mark.parametrize("case", FLASH_CASES)
+def test_flash_attention_matches_reference(case, tiles):
+    B, H, LQ, LK, DK, causal, p, with_bias = FLASH_CASES[case]
+    dev, ref = make_case(*FLASH_CASES[case])
+    d, seed, alpha, qkv_args = dev["d"], dev["seed"], dev["alpha"], dev["qkv_args"]
+    cfg = FLASH_TILES[tiles] or flash_config(DK)
+    defs = dict(USE_HALF=1, ATT=1, FLASH=1, AQ=LQ, AK=LK, AQP=_pad16(LQ),
+                AKP=_pad16(LK), DK=DK, CAUSAL=causal, **cfg)
+    kf_, kq_, kkv_ = (driver.compile_kernel(_SOURCE, n, defs)
+                      for n in ("flash_fwd", "flash_bwd_q", "flash_bwd_kv"))
+    fwd_smem, kv_smem, _ = flash_smem(DK, cfg)
+    for k_ in (kf_, kq_):
+        k_.set_max_dynamic_shared(fwd_smem)
+    kkv_.set_max_dynamic_shared(kv_smem)
+    qgrid = (-(-LQ // (16 * cfg["NWF"])), B * H)
+    kgrid = (-(-LK // (16 * cfg["NWK"])), B * H)
+
+    out = driver.zeros((B * LQ, d), np.float16)
+    glse = driver.zeros(2 * B * H * LQ, np.float32)
+    kf_(qgrid, 32 * cfg["NWF"], *qkv_args, dev["gkid"], out, d, glse, H, PAD,
+        np.uint32(seed), p, alpha, shared_mem=fwd_smem)
+    check_forward(out, glse, ref, B, H, LQ)
+
+    dq_b, dkv_b, dbq, dbkv = grad_buffers(B, LQ, LK, d, with_bias)
+    D = driver.zeros(B * H * LQ, np.float32)
+    ptr = driver.ptr
+    kq_(qgrid, 32 * cfg["NWF"], *qkv_args, dev["gkid"], out, d, dev["gdout"], d,
+        glse, ptr(dq_b), d, ptr(dbq) if dbq else None, D,
+        H, PAD, np.uint32(seed), p, alpha, shared_mem=fwd_smem)
+    kkv_(kgrid, 32 * cfg["NWK"], *qkv_args, dev["gkid"], dev["gdout"], d, glse, D,
+         ptr(dkv_b), 2 * d, ptr(dkv_b, d), 2 * d,
+         ptr(dbkv) if dbkv else None, ptr(dbkv, d) if dbkv else None,
+         H, PAD, np.uint32(seed), p, alpha, shared_mem=kv_smem)
+    check_backward(dq_b, dkv_b, dbq, dbkv, ref, d, with_bias)

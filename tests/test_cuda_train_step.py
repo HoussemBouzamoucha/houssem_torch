@@ -121,17 +121,22 @@ def test_fp16_close_to_cpu():
         assert cos > 0.99, (name, cos)
 
 
+@pytest.mark.parametrize("mode", [True, "flash"])
 @pytest.mark.parametrize("attention_bias", [True, False])
-def test_fused_attention_matches_unfused(attention_bias):
+def test_fused_attention_matches_unfused(attention_bias, mode):
     """fp16, dropout on: both attention paths use the same dropout masks
     (same seeds, same element indices), so they must agree to rounding.
     GELU, because with ReLU and a tiny batch one unit sitting at ~0 can flip
-    sign between two roundings and move a few gradients by several %."""
+    sign between two roundings and move a few gradients by several %.
+    mode "flash": the streamed kernels (the all-padding target row is the
+    one place their causal semantics differ; its loss is ignored)."""
     cfg = small_config(dropout=0.1, activation="gelu",
                        attention_bias=attention_bias)
-    _, fused = build(cfg, precision="fp16")
+    _, fused = build(cfg, precision="fp16", fused_attention=mode)
     _, plain = build(cfg, precision="fp16", fused_attention=False)
     assert fused.k_attn and not plain.k_attn      # the paths really differ
+    kinds = {k.kind for k in fused.k_attn.values()}
+    assert kinds == {"flash" if mode == "flash" else "whole"}, kinds
     src, tgt_in, tgt_out = batch(cfg)
     fused.forward_backward(src, tgt_in, tgt_out)
     plain.forward_backward(src, tgt_in, tgt_out)
@@ -140,6 +145,38 @@ def test_fused_attention_matches_unfused(attention_bias):
     for name in a:
         err = np.linalg.norm(a[name] - b[name]) / (np.linalg.norm(b[name]) + 1e-8)
         # zero-gradient key biases are pure rounding noise in both paths
+        if np.linalg.norm(b[name]) > 1e-4:
+            assert err < 2e-2, (name, err)
+
+
+def test_long_sequences_pick_flash_and_match_unfused():
+    """Sequences too long for the whole-sequence kernels (d_k 64, ~90
+    tokens): the default picks the streamed kernels for every attention
+    shape, and they agree with the unfused path, dropout on."""
+    from houssem_torch.backends.cuda.train_step import TrainStep
+    cfg = small_config(d_model=128, n_heads=2, d_ff=128, dropout=0.1,
+                       activation="gelu", max_len=128)
+    Bl, Sl, Tl = 2, 90, 80
+    rng = np.random.default_rng(1)
+    src = rng.integers(3, cfg.vocab_size, (Bl, Sl))
+    tgt = rng.integers(3, cfg.vocab_size, (Bl, Tl + 1))
+    src[1, 60:] = cfg.pad_id
+    tgt[1, 50:] = cfg.pad_id
+    tgt[:, 0] = cfg.bos_id
+    steps = []
+    for mode in (True, False):
+        ht.manual_seed(0)
+        steps.append(TrainStep(Transformer(cfg), Bl, Sl, Tl, precision="fp16",
+                               fused_attention=mode))
+    flash, plain = steps
+    assert {k.kind for k in flash.k_attn.values()} == {"flash"}
+    assert len(flash.k_attn) == 3 and not plain.k_attn
+    for st in steps:
+        st.forward_backward(src, tgt[:, :-1], tgt[:, 1:])
+    assert flash.last_loss() == pytest.approx(plain.last_loss(), rel=2e-3)
+    a, b = flash.gradients(), plain.gradients()
+    for name in a:
+        err = np.linalg.norm(a[name] - b[name]) / (np.linalg.norm(b[name]) + 1e-8)
         if np.linalg.norm(b[name]) > 1e-4:
             assert err < 2e-2, (name, err)
 

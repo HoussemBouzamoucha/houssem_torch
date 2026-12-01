@@ -1,0 +1,222 @@
+"""Time the streamed (flash) attention kernels against the whole-sequence
+kernels (where those fit) and torch's scaled_dot_product_attention.
+
+Self-attention, fp16, dropout 0.1, a quarter of each sentence padding, the
+Q/K/V bias gradients on. The batch keeps B*L ~ TOKENS rows, so every
+length does about the same projection work in a real step. Per shape and
+causal mode: forward and backward time (median of several runs) of
+  whole   attn_fwd / attn_bwd (only where a head fits in shared memory)
+  flash   flash_fwd / flash_bwd_q + flash_bwd_kv
+  torch   F.scaled_dot_product_attention on (B, H, L, DK) tensors with a
+          boolean mask (its memory-efficient kernel on the T4); torch gets
+          heads already split and no bias add, a slight edge.
+
+    python benchmarks/flash_bench.py
+    python benchmarks/flash_bench.py --L 128,256 --DK 128
+    python benchmarks/flash_bench.py --cfgs "64,4,4,64;32,4,4,32;32,4,2,32"
+        (also sweep the flash tile sizes BK,NWF,NWK,BQ)
+"""
+import argparse
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # run from anywhere
+
+from houssem_torch.backends.cuda import driver  # noqa: E402
+from houssem_torch.backends.cuda.train_step import (  # noqa: E402
+    _ATT_BWD_WARPS, _ATT_QREG, _ATT_WARPS, _SMEM_LIMIT, _SOURCE, _pad16,
+    attn_smem, flash_config, flash_smem)
+
+
+def median_time(fn, reps, iters):
+    for _ in range(3):
+        fn()
+    driver.synchronize()
+    times = []
+    for _ in range(reps):
+        t = driver.Timer()
+        t.start()
+        for _ in range(iters):
+            fn()
+        times.append(t.stop() / iters)
+    return float(np.median(times))
+
+
+class Inputs:
+    def __init__(self, B, H, L, DK):
+        d = H * DK
+        rng = np.random.default_rng(0)
+        f16 = lambda a: a.astype(np.float16)  # noqa: E731
+        self.B, self.H, self.L, self.DK, self.d = B, H, L, DK, d
+        self.qkv = driver.from_numpy(f16(rng.standard_normal((B * L, 3 * d))))
+        self.bias = driver.from_numpy(f16(rng.standard_normal(3 * d) * 0.1))
+        kid = rng.integers(3, 50, (B, L)).astype(np.int32)
+        kid[:, L - L // 4:] = 0                     # some trailing padding
+        self.kid_np = kid
+        self.kid = driver.from_numpy(kid)
+        self.dout = driver.from_numpy(f16(rng.standard_normal((B * L, d))))
+        self.out = driver.zeros((B * L, d), np.float16)
+        self.lse = driver.zeros(2 * B * H * L, np.float32)
+        self.D = driver.zeros(B * H * L, np.float32)
+        self.gqkv = driver.zeros((B * L, 3 * d), np.float16)
+        self.gb = driver.zeros(3 * d)
+        ptr = driver.ptr
+        self.qkv_args = [ptr(self.qkv, 0), 3 * d, ptr(self.bias, 0),
+                         ptr(self.qkv, d), 3 * d, ptr(self.bias, d),
+                         ptr(self.qkv, 2 * d), 3 * d, ptr(self.bias, 2 * d)]
+        self.alpha = 1.0 / math.sqrt(DK)
+
+
+def bench_whole(x, causal, p, reps, iters):
+    L, DK, d = x.L, x.DK, x.d
+    fwd_smem, bwd_smem, static = attn_smem(L, L, DK)
+    if bwd_smem + static > _SMEM_LIMIT:
+        return None
+    defs = dict(USE_HALF=1, ATT=1, AQ=L, AK=L, AQP=_pad16(L), AKP=_pad16(L),
+                DK=DK, CAUSAL=causal, NW=_ATT_WARPS, NWB=_ATT_BWD_WARPS,
+                QREG=_ATT_QREG)
+    kf = driver.compile_kernel(_SOURCE, "attn_fwd", defs)
+    kb = driver.compile_kernel(_SOURCE, "attn_bwd", defs)
+    kf.set_max_dynamic_shared(fwd_smem)
+    kb.set_max_dynamic_shared(bwd_smem)
+    ptr, BH = driver.ptr, x.B * x.H
+
+    def fwd():
+        kf(BH, 32 * _ATT_WARPS, *x.qkv_args, x.kid, x.out, d, x.lse, x.H, 0,
+           np.uint32(7), p, x.alpha, shared_mem=fwd_smem)
+
+    def bwd():
+        kb(BH, 32 * _ATT_BWD_WARPS, *x.qkv_args, x.kid, x.out, d, x.dout, d,
+           x.lse, ptr(x.gqkv, 0), 3 * d, ptr(x.gqkv, d), 3 * d,
+           ptr(x.gqkv, 2 * d), 3 * d, ptr(x.gb, 0), ptr(x.gb, d),
+           ptr(x.gb, 2 * d), x.H, 0, np.uint32(7), p, x.alpha,
+           shared_mem=bwd_smem)
+    return median_time(fwd, reps, iters), median_time(bwd, reps, iters)
+
+
+def bench_flash(x, causal, p, reps, iters, cfg):
+    L, DK, d = x.L, x.DK, x.d
+    fwd_smem, kv_smem, static = flash_smem(DK, cfg)
+    if max(fwd_smem, kv_smem) + static > _SMEM_LIMIT:
+        return None
+    defs = dict(USE_HALF=1, ATT=1, FLASH=1, AQ=L, AK=L, AQP=_pad16(L),
+                AKP=_pad16(L), DK=DK, CAUSAL=causal, **cfg)
+    kf, kq, kkv = (driver.compile_kernel(_SOURCE, n, defs)
+                   for n in ("flash_fwd", "flash_bwd_q", "flash_bwd_kv"))
+    kf.set_max_dynamic_shared(fwd_smem)
+    kq.set_max_dynamic_shared(fwd_smem)
+    kkv.set_max_dynamic_shared(kv_smem)
+    ptr, BH = driver.ptr, x.B * x.H
+    qgrid = (-(-L // (16 * cfg["NWF"])), BH)
+    kgrid = (-(-L // (16 * cfg["NWK"])), BH)
+
+    def fwd():
+        kf(qgrid, 32 * cfg["NWF"], *x.qkv_args, x.kid, x.out, d, x.lse, x.H, 0,
+           np.uint32(7), p, x.alpha, shared_mem=fwd_smem)
+
+    def bwd():
+        kq(qgrid, 32 * cfg["NWF"], *x.qkv_args, x.kid, x.out, d, x.dout, d,
+           x.lse, ptr(x.gqkv, 0), 3 * d, ptr(x.gb, 0), x.D, x.H, 0,
+           np.uint32(7), p, x.alpha, shared_mem=fwd_smem)
+        kkv(kgrid, 32 * cfg["NWK"], *x.qkv_args, x.kid, x.dout, d, x.lse, x.D,
+            ptr(x.gqkv, d), 3 * d, ptr(x.gqkv, 2 * d), 3 * d,
+            ptr(x.gb, d), ptr(x.gb, 2 * d), x.H, 0, np.uint32(7), p, x.alpha,
+            shared_mem=kv_smem)
+    return median_time(fwd, reps, iters), median_time(bwd, reps, iters)
+
+
+def bench_torch(x, causal, p, reps, iters):
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    B, H, L, DK = x.B, x.H, x.L, x.DK
+    g = torch.Generator(device="cuda").manual_seed(0)
+    mk = lambda: torch.randn(B, H, L, DK, device="cuda", dtype=torch.float16,  # noqa: E731
+                             generator=g).requires_grad_()
+    q, k, v = mk(), mk(), mk()
+    keep = torch.from_numpy(x.kid_np != 0).cuda()[:, None, None, :]
+    if causal:
+        keep = keep & torch.ones(L, L, dtype=torch.bool, device="cuda").tril()
+    keep = keep.expand(B, 1, L, L)
+    dout = torch.randn(B, H, L, DK, device="cuda", dtype=torch.float16)
+
+    def fwd():
+        with torch.no_grad():
+            F.scaled_dot_product_attention(q, k, v, attn_mask=keep, dropout_p=p)
+
+    def fwd_bwd():
+        o = F.scaled_dot_product_attention(q, k, v, attn_mask=keep, dropout_p=p)
+        torch.autograd.grad(o, (q, k, v), dout)
+
+    def timed(fn):
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        times = []
+        for _ in range(reps):
+            a, b = torch.cuda.Event(True), torch.cuda.Event(True)
+            a.record()
+            for _ in range(iters):
+                fn()
+            b.record()
+            b.synchronize()
+            times.append(a.elapsed_time(b) / iters)
+        return float(np.median(times))
+    f = timed(fwd)
+    return f, timed(fwd_bwd) - f
+
+
+def parse_cfgs(text):
+    out = []
+    for item in text.split(";"):
+        bk, nwf, nwk, bq = (int(v) for v in item.split(","))
+        out.append(dict(BK=bk, NWF=nwf, NWK=nwk, BQ=bq))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--L", default="64,100,128,192,256")
+    ap.add_argument("--DK", default="64,128")
+    ap.add_argument("--d", type=int, default=512, help="model width (H = d / DK)")
+    ap.add_argument("--tokens", type=int, default=4096, help="B = tokens // L")
+    ap.add_argument("--p", type=float, default=0.1)
+    ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--cfgs", default="", help="flash tiles to sweep: "
+                    "'BK,NWF,NWK,BQ;...' (default: flash_config(DK))")
+    a = ap.parse_args()
+    info = driver.device_info()
+    print(f"{info.name}: d={a.d}, B*L~{a.tokens}, p={a.p}; times in us "
+          f"(fwd / bwd / sum)")
+    fmt = lambda r: "-" if r is None else (  # noqa: E731
+        f"{r[0] * 1e3:7.0f} /{r[1] * 1e3:7.0f} /{(r[0] + r[1]) * 1e3:7.0f}")
+    for DK in (int(v) for v in a.DK.split(",")):
+        H = a.d // DK
+        cfgs = parse_cfgs(a.cfgs) if a.cfgs else [flash_config(DK)]
+        for L in (int(v) for v in a.L.split(",")):
+            B = max(1, a.tokens // L)
+            x = Inputs(B, H, L, DK)
+            for causal in (0, 1):
+                head = f"DK={DK:3d} L={L:4d} B={B:3d} H={H} causal={causal}"
+                whole = bench_whole(x, causal, a.p, a.reps, a.iters)
+                torch_r = bench_torch(x, causal, a.p, a.reps, a.iters)
+                print(f"{head} | whole {fmt(whole)} | torch {fmt(torch_r)}")
+                for cfg in cfgs:
+                    r = bench_flash(x, causal, a.p, a.reps, a.iters, cfg)
+                    tag = ",".join(str(cfg[k]) for k in ("BK", "NWF", "NWK", "BQ"))
+                    vs = ""
+                    if r is not None and torch_r is not None:
+                        vs = f"  ({sum(torch_r) / sum(r):.2f}x vs torch)"
+                    print(f"    flash[{tag}] {fmt(r)}{vs}")
+
+
+if __name__ == "__main__":
+    main()
