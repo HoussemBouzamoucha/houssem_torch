@@ -131,9 +131,11 @@ def make_case(B, H, LQ, LK, DK, causal, p, with_bias):
     gbq = driver.from_numpy(bias_q) if with_bias else None
     gbkv = driver.from_numpy(bias_kv) if with_bias else None
     ptr = driver.ptr
+    # the kernels read the dropout seed through a device pointer
+    gseed = driver.from_numpy(np.array([seed], np.int32))
     dev = dict(
-        d=d, seed=seed, alpha=alpha, gkid=driver.from_numpy(kid),
-        gdout=driver.from_numpy(dout), keep=(gq, gkv, gbq, gbkv),
+        d=d, seed=ptr(gseed), alpha=alpha, gkid=driver.from_numpy(kid),
+        gdout=driver.from_numpy(dout), keep=(gq, gkv, gbq, gbkv, gseed),
         qkv_args=[ptr(gq), d, ptr(gbq) if gbq else None,
                   ptr(gkv), 2 * d, ptr(gbkv) if gbkv else None,
                   ptr(gkv, d), 2 * d, ptr(gbkv, d) if gbkv else None])
@@ -195,7 +197,7 @@ def test_fused_attention_matches_reference(case, nwb, qreg):
     out = driver.zeros((B * LQ, d), np.float16)
     glse = driver.zeros(2 * B * H * LQ, np.float32)  # (row max, log sum)
     kf_(B * H, 32 * _ATT_WARPS, *qkv_args, dev["gkid"], out, d, glse, H, PAD,
-        np.uint32(seed), p, alpha, shared_mem=fwd_smem)
+        seed, p, alpha, shared_mem=fwd_smem)
     check_forward(out, glse, ref, B, H, LQ)
 
     dq_b, dkv_b, dbq, dbkv = grad_buffers(B, LQ, LK, d, with_bias)
@@ -204,7 +206,7 @@ def test_fused_attention_matches_reference(case, nwb, qreg):
         ptr(dq_b), d, ptr(dkv_b), 2 * d, ptr(dkv_b, d), 2 * d,
         ptr(dbq) if dbq else None, ptr(dbkv) if dbkv else None,
         ptr(dbkv, d) if dbkv else None,
-        H, PAD, np.uint32(seed), p, alpha, shared_mem=bwd_smem)
+        H, PAD, seed, p, alpha, shared_mem=bwd_smem)
     check_backward(dq_b, dkv_b, dbq, dbkv, ref, d, with_bias)
 
 
@@ -244,7 +246,7 @@ def test_flash_attention_matches_reference(case, tiles):
     out = driver.zeros((B * LQ, d), np.float16)
     glse = driver.zeros(2 * B * H * LQ, np.float32)
     kf_(qgrid, 32 * cfg["NWF"], *qkv_args, dev["gkid"], out, d, glse, H, PAD,
-        np.uint32(seed), p, alpha, shared_mem=fwd_smem)
+        seed, p, alpha, shared_mem=fwd_smem)
     check_forward(out, glse, ref, B, H, LQ)
 
     dq_b, dkv_b, dbq, dbkv = grad_buffers(B, LQ, LK, d, with_bias)
@@ -252,9 +254,9 @@ def test_flash_attention_matches_reference(case, tiles):
     ptr = driver.ptr
     kq_(qgrid, 32 * cfg["NWF"], *qkv_args, dev["gkid"], out, d, dev["gdout"], d,
         glse, ptr(dq_b), d, ptr(dbq) if dbq else None, D,
-        H, PAD, np.uint32(seed), p, alpha, shared_mem=fwd_smem)
+        H, PAD, seed, p, alpha, shared_mem=fwd_smem)
     kkv_(kgrid, 32 * cfg["NWK"], *qkv_args, dev["gkid"], dev["gdout"], d, glse, D,
          ptr(dkv_b), 2 * d, ptr(dkv_b, d), 2 * d,
          ptr(dbkv) if dbkv else None, ptr(dbkv, d) if dbkv else None,
-         H, PAD, np.uint32(seed), p, alpha, shared_mem=kv_smem)
+         H, PAD, seed, p, alpha, shared_mem=kv_smem)
     check_backward(dq_b, dkv_b, dbq, dbkv, ref, d, with_bias)

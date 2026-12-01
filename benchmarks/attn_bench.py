@@ -55,16 +55,18 @@ def bench(B, H, L, DK, causal, p, reps, iters, source=_SOURCE,
                 ptr(qkv, 2 * d), 3 * d, ptr(bias, 2 * d)]
     alpha = 1.0 / math.sqrt(DK)
     threads = 32 * _ATT_WARPS
+    seed_buf = driver.from_numpy(np.array([7], np.int32))  # read via pointer
+    seed = ptr(seed_buf)
 
     def fwd():
-        kf(B * H, threads, *qkv_args, kid, out, d, lse, H, 0, np.uint32(7), p,
+        kf(B * H, threads, *qkv_args, kid, out, d, lse, H, 0, seed, p,
            alpha, shared_mem=fwd_smem)
 
     def bwd():
         kb(B * H, 32 * nwb, *qkv_args, kid, out, d, dout, d, lse,
            ptr(gqkv, 0), 3 * d, ptr(gqkv, d), 3 * d, ptr(gqkv, 2 * d), 3 * d,
            ptr(gb, 0), ptr(gb, d), ptr(gb, 2 * d),
-           H, 0, np.uint32(7), p, alpha, shared_mem=bwd_smem)
+           H, 0, seed, p, alpha, shared_mem=bwd_smem)
 
     res = {}
     for name, fn in (("fwd", fwd), ("bwd", bwd)):

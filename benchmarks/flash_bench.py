@@ -70,7 +70,7 @@ class Inputs:
         self.alpha = 1.0 / math.sqrt(DK)
         # the kernels read the dropout seed through a pointer (as TrainStep's
         # per-step seed table), so keep it in device memory
-        self.seed_buf = driver.from_numpy(np.array([7], np.uint32))
+        self.seed_buf = driver.from_numpy(np.array([7], np.int32))
         self.seed = ptr(self.seed_buf, 0)
 
 
