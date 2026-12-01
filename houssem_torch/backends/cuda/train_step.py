@@ -522,6 +522,7 @@ class TrainStep:
         self.k_ce = self._kernel("cross_entropy")
         self.k_reset = self._kernel("reset_scalars")
         self.k_sumsq = self._kernel("sum_squares")
+        self.k_sum_partials = self._kernel("sum_partials")
         self.k_prepare = self._kernel("step_prepare")
         self.k_adamw = self._kernel("adamw")
 
@@ -1283,7 +1284,11 @@ class TrainStep:
     def _update(self):
         n = self.n_params
         n4 = n // 4
-        self.k_sumsq(self._grid(n4), _THREADS, self.grad, n4, self.scalars[1:2])
+        grid = self._grid(n4)
+        if getattr(self, "_partials", None) is None or self._partials.size < grid:
+            self._partials = drv.zeros(grid, np.float32)
+        self.k_sumsq(grid, _THREADS, self.grad, n4, self._partials)
+        self.k_sum_partials(1, _THREADS, self._partials, grid, self.scalars[1:2])
         self.k_prepare(1, 1, self.scalars, self.beta1, self.beta2,
                        float(self.max_grad_norm or 0.0), int(self.half),
                        int(self.growth_interval))

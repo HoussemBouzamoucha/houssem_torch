@@ -75,8 +75,15 @@ def test_data_parallel_equals_accumulation(precision, grad_dtype):
     cfg = small_config()
     r0, r1 = distributed.launch(dp_worker, precision, True, nprocs=2,
                                 grad_dtype=grad_dtype)
-    # Identical weights on every rank, bit for bit.
-    assert np.array_equal(r0["master"], r1["master"])
+    # Identical summed gradients and weights on every rank, bit for bit.
+    for name in r0["grads"]:
+        g0, g1 = r0["grads"][name], r1["grads"][name]
+        assert np.array_equal(g0, g1), (
+            f"{name}: summed gradients differ across ranks at "
+            f"{int((g0 != g1).sum())} entries, max {np.abs(g0 - g1).max()}")
+    diff = r0["master"] != r1["master"]
+    assert not diff.any(), (f"weights differ across ranks at {int(diff.sum())} "
+                            f"entries, max {np.abs(r0['master'] - r1['master']).max()}")
     assert r0["losses"] == r1["losses"]
 
     # One GPU, gradient accumulation over the same two batches per step.

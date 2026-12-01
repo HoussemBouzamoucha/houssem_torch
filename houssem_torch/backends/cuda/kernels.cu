@@ -2101,9 +2101,13 @@ extern "C" __global__ void reset_scalars(float* s) {
     s[2] = 0.f;
 }
 
-// n4 = number of float4 groups (the flat buffers are padded to 64).
+// Sum of squares of the gradients, deterministic (no atomics), so that
+// data-parallel ranks holding the same gradients compute the same norm, clip
+// and update bit for bit: each block writes its partial sum, then one block
+// adds them in a fixed order. n4 = number of float4 groups (the flat buffers
+// are padded to 64).
 extern "C" __global__ void sum_squares(const float4* __restrict__ g, int n4,
-                                       float* __restrict__ out) {
+                                       float* __restrict__ partial) {
     __shared__ float red[32];
     float acc = 0.f;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4;
@@ -2112,7 +2116,17 @@ extern "C" __global__ void sum_squares(const float4* __restrict__ g, int n4,
         acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     acc = block_sum(acc, red);
-    if (threadIdx.x == 0) atomicAdd(out, acc);
+    if (threadIdx.x == 0) partial[blockIdx.x] = acc;
+}
+
+// One block: out[0] += sum of partial[0 .. n).
+extern "C" __global__ void sum_partials(const float* __restrict__ partial, int n,
+                                        float* __restrict__ out) {
+    __shared__ float red[32];
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc += partial[i];
+    acc = block_sum(acc, red);
+    if (threadIdx.x == 0) out[0] += acc;
 }
 
 // Data-parallel gradient exchange in fp16 (half the bytes of fp32):
