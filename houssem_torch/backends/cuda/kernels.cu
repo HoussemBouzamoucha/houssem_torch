@@ -2101,9 +2101,13 @@ extern "C" __global__ void reset_scalars(float* s) {
     s[2] = 0.f;
 }
 
-// n4 = number of float4 groups (the flat buffers are padded to 64).
+// Sum of squares of the gradients, deterministic (no atomics), so that
+// data-parallel ranks holding the same gradients compute the same norm, clip
+// and update bit for bit: each block writes its partial sum, then one block
+// adds them in a fixed order. n4 = number of float4 groups (the flat buffers
+// are padded to 64).
 extern "C" __global__ void sum_squares(const float4* __restrict__ g, int n4,
-                                       float* __restrict__ out) {
+                                       float* __restrict__ partial) {
     __shared__ float red[32];
     float acc = 0.f;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4;
@@ -2112,7 +2116,43 @@ extern "C" __global__ void sum_squares(const float4* __restrict__ g, int n4,
         acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     acc = block_sum(acc, red);
-    if (threadIdx.x == 0) atomicAdd(out, acc);
+    if (threadIdx.x == 0) partial[blockIdx.x] = acc;
+}
+
+// One block: out[0] += sum of partial[0 .. n).
+extern "C" __global__ void sum_partials(const float* __restrict__ partial, int n,
+                                        float* __restrict__ out) {
+    __shared__ float red[32];
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc += partial[i];
+    acc = block_sum(acc, red);
+    if (threadIdx.x == 0) out[0] += acc;
+}
+
+// Data-parallel gradient exchange in fp16 (half the bytes of fp32):
+// h = half(g * s) before the all-reduce, g = float(h) * s after it.
+// Overflow becomes inf, which step_prepare then skips like any other.
+extern "C" __global__ void grad_to_half(const float4* __restrict__ g,
+                                        uint2* __restrict__ h, int n4, float s) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4;
+         i += gridDim.x * blockDim.x) {
+        float4 v = g[i];
+        __half2 a = __floats2half2_rn(v.x * s, v.y * s);
+        __half2 b = __floats2half2_rn(v.z * s, v.w * s);
+        h[i] = make_uint2(*reinterpret_cast<unsigned*>(&a),
+                          *reinterpret_cast<unsigned*>(&b));
+    }
+}
+
+extern "C" __global__ void grad_from_half(const uint2* __restrict__ h,
+                                          float4* __restrict__ g, int n4, float s) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4;
+         i += gridDim.x * blockDim.x) {
+        uint2 u = h[i];
+        float2 a = __half22float2(*reinterpret_cast<__half2*>(&u.x));
+        float2 b = __half22float2(*reinterpret_cast<__half2*>(&u.y));
+        g[i] = make_float4(a.x * s, a.y * s, b.x * s, b.y * s);
+    }
 }
 
 // One thread. Decides this step's gradient coefficient, whether to skip

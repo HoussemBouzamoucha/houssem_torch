@@ -367,6 +367,7 @@ class TrainStep:
         # uploaded from one of two pinned slots before each update.
         self._lr_stage = _Staging([((1,), np.float32)])
         self._count = 1
+        self._dp = None               # distributed.Context (data_parallel)
         if tune_gemms:
             self._warm_up(tune=True)
 
@@ -521,6 +522,7 @@ class TrainStep:
         self.k_ce = self._kernel("cross_entropy")
         self.k_reset = self._kernel("reset_scalars")
         self.k_sumsq = self._kernel("sum_squares")
+        self.k_sum_partials = self._kernel("sum_partials")
         self.k_prepare = self._kernel("step_prepare")
         self.k_adamw = self._kernel("adamw")
 
@@ -1222,19 +1224,71 @@ class TrainStep:
         self._backward()
 
     def update(self, lr: float) -> None:
-        """Gradient norm, loss-scale bookkeeping, clipping and AdamW."""
+        """Gradient norm, loss-scale bookkeeping, clipping and AdamW (data
+        parallel: after summing gradients and loss over all ranks)."""
         with self._on_stream():
             (host,) = self._lr_stage.acquire()
             host[0] = lr
             self.scalars[10:11].copy_from_async(host)
             self._lr_stage.release()
             with drv.region("optimizer"):
+                if self._dp is not None:
+                    self._dp_reduce()
                 self._run("update", self._update)
+
+    def data_parallel(self, ctx) -> None:
+        """Train as one of ctx.world replicas, one per GPU (see
+        houssem_torch.backends.cuda.distributed): every update first sums
+        the gradients and the loss over all ranks, so every rank applies
+        the same update and the weights stay identical.
+
+        Pass each forward_backward the target tokens of all ranks' batches
+        (`tokens=distributed.target_tokens(batches, pad)`): the step then
+        equals one batch holding every rank's rows. Call this once, before
+        training, on every rank; it copies rank 0's weights to all of them
+        and gives each rank its own dropout stream.
+        """
+        self._dp = ctx
+        with self._on_stream():
+            ctx.broadcast(self.master)
+            if self.work is not self.master:
+                ctx.broadcast(self.work)
+        # Same seed on every rank -> same draw; mixed with the rank it gives
+        # each rank its own stream (shared in place with with_shape steps).
+        base = int(self._rng.integers(0, 2 ** 63))
+        self._rng.bit_generator.state = np.random.default_rng(
+            [base, ctx.rank]).bit_generator.state
+        if ctx.grad_dtype == "fp16" and ctx.world > 1:
+            self._grad_half = drv.empty(self.n_params, np.float16)
+            self.k_to_half = self._kernel("grad_to_half")
+            self.k_from_half = self._kernel("grad_from_half")
+        drv.synchronize()
+
+    def _dp_reduce(self):
+        ctx = self._dp
+        if ctx.world > 1:
+            if ctx.grad_dtype == "fp16":
+                # Pre-divide by the world size so the fp16 sum cannot
+                # overflow where every term fits.
+                n4 = self.n_params // 4
+                grid = self._grid(n4)
+                self.k_to_half(grid, _THREADS, self.grad, self._grad_half, n4,
+                               1.0 / ctx.world)
+                ctx.all_reduce(self._grad_half)
+                self.k_from_half(grid, _THREADS, self._grad_half, self.grad, n4,
+                                 float(ctx.world))
+            else:
+                ctx.all_reduce(self.grad)
+            ctx.all_reduce(self.scalars[2:3])      # loss
 
     def _update(self):
         n = self.n_params
         n4 = n // 4
-        self.k_sumsq(self._grid(n4), _THREADS, self.grad, n4, self.scalars[1:2])
+        grid = self._grid(n4)
+        if getattr(self, "_partials", None) is None or self._partials.size < grid:
+            self._partials = drv.zeros(grid, np.float32)
+        self.k_sumsq(grid, _THREADS, self.grad, n4, self._partials)
+        self.k_sum_partials(1, _THREADS, self._partials, grid, self.scalars[1:2])
         self.k_prepare(1, 1, self.scalars, self.beta1, self.beta2,
                        float(self.max_grad_norm or 0.0), int(self.half),
                        int(self.growth_interval))
@@ -1439,6 +1493,10 @@ class BucketedTrainStep:
 
     def update(self, lr: float) -> None:
         self.main.update(lr)
+
+    def data_parallel(self, ctx) -> None:
+        """See TrainStep.data_parallel (all buckets share the gradients)."""
+        self.main.data_parallel(ctx)
 
     def __call__(self, src, tgt_in, tgt_out, lr: float) -> None:
         """One training step on the batch's bucket (queued, does not wait)."""
