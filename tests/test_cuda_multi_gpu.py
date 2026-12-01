@@ -64,7 +64,8 @@ def dp_worker(ctx, precision, perturb):
                               tokens=distributed.target_tokens(batches, cfg.pad_id))
         step.update(LR)
         losses.append(step.last_loss())
-    return dict(master=step.master.numpy(), losses=losses, stats=step.stats())
+    return dict(master=step.master.numpy(), losses=losses, stats=step.stats(),
+                grads=step.gradients())        # the last step's, summed
 
 
 @pytest.mark.parametrize("precision,grad_dtype", [("fp32", "fp32"),
@@ -87,13 +88,21 @@ def test_data_parallel_equals_accumulation(precision, grad_dtype):
     want = ref.master.numpy()
     tol = 1e-5 if precision == "fp32" else 2e-3
     np.testing.assert_allclose(r0["losses"], ref_losses, rtol=tol, atol=tol)
+    assert r0["stats"]["steps"] == STEPS
+
+    # The summed gradients of the last step: what the exchange must get right.
+    g_tol = 1e-5 if grad_dtype == "fp32" else 2e-3
+    for name, g in ref.gradients().items():
+        scale = np.abs(g).max() + 1e-12
+        np.testing.assert_allclose(r0["grads"][name], g, rtol=0, atol=g_tol * scale,
+                                   err_msg=name)
+
+    # Weights after the AdamW updates. AdamW divides each gradient by its own
+    # running size, so a gradient that is pure rounding noise (the attention
+    # key bias: softmax ignores a per-row constant, its true gradient is 0)
+    # turns a different summation order into a +-lr step. Compare on average.
     moved = np.abs(want - make_step(cfg, precision, 0).master.numpy())
     err = np.abs(r0["master"] - want)
-    if grad_dtype == "fp32":
-        # Only the summation order differs (and fp16 activations round alike).
-        assert err.max() <= 1e-4 * moved.max(), (err.max(), moved.max())
-    else:
-        # fp16 gradients: AdamW may flip the sign of a few near-zero
-        # updates; on average the weights must agree closely.
-        assert err.mean() <= 1e-2 * moved.mean(), (err.mean(), moved.mean())
-    assert r0["stats"]["steps"] == STEPS
+    worst = int(err.argmax())
+    worst_name = max((o, n) for n, o in ref.offsets.items() if o <= worst)[1]
+    assert err.mean() <= 1e-2 * moved.mean(), (err.mean(), moved.mean(), worst_name)
