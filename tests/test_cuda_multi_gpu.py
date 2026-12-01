@@ -57,15 +57,17 @@ def dp_worker(ctx, precision, perturb):
         # Start rank 1 from other weights: data_parallel must overwrite them.
         step.master.copy_from(step.master.numpy() + 1.0)
     step.data_parallel(ctx)
-    losses = []
+    losses, first_grads = [], None
     for i in range(STEPS):
         batches = global_batches(cfg, i, ctx.world)
         step.forward_backward(*batches[ctx.rank],
                               tokens=distributed.target_tokens(batches, cfg.pad_id))
         step.update(LR)
         losses.append(step.last_loss())
+        if i == 0:
+            first_grads = step.gradients()     # summed over the ranks
     return dict(master=step.master.numpy(), losses=losses, stats=step.stats(),
-                grads=step.gradients())        # the last step's, summed
+                grads=first_grads)
 
 
 @pytest.mark.parametrize("precision,grad_dtype", [("fp32", "fp32"),
@@ -92,14 +94,18 @@ def test_data_parallel_equals_accumulation(precision, grad_dtype):
     for i in range(STEPS):
         ref.accumulate_step(global_batches(cfg, i, 2), LR)
         ref_losses.append(ref.last_loss())
+        if i == 0:
+            ref_grads = ref.gradients()
     want = ref.master.numpy()
     tol = 1e-5 if precision == "fp32" else 2e-3
     np.testing.assert_allclose(r0["losses"], ref_losses, rtol=tol, atol=tol)
     assert r0["stats"]["steps"] == STEPS
 
-    # The summed gradients of the last step: what the exchange must get right.
+    # The summed gradients of the first step (same weights on both sides):
+    # what the exchange itself must get right. Later steps start from weights
+    # that AdamW has already moved apart a little (see below).
     g_tol = 1e-5 if grad_dtype == "fp32" else 2e-3
-    for name, g in ref.gradients().items():
+    for name, g in ref_grads.items():
         scale = np.abs(g).max() + 1e-12
         np.testing.assert_allclose(r0["grads"][name], g, rtol=0, atol=g_tol * scale,
                                    err_msg=name)
