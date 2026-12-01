@@ -68,6 +68,10 @@ class Inputs:
                          ptr(self.qkv, d), 3 * d, ptr(self.bias, d),
                          ptr(self.qkv, 2 * d), 3 * d, ptr(self.bias, 2 * d)]
         self.alpha = 1.0 / math.sqrt(DK)
+        # the kernels read the dropout seed through a pointer (as TrainStep's
+        # per-step seed table), so keep it in device memory
+        self.seed_buf = driver.from_numpy(np.array([7], np.uint32))
+        self.seed = ptr(self.seed_buf, 0)
 
 
 def bench_whole(x, causal, p, reps, iters):
@@ -86,13 +90,13 @@ def bench_whole(x, causal, p, reps, iters):
 
     def fwd():
         kf(BH, 32 * _ATT_WARPS, *x.qkv_args, x.kid, x.out, d, x.lse, x.H, 0,
-           np.uint32(7), p, x.alpha, shared_mem=fwd_smem)
+           x.seed, p, x.alpha, shared_mem=fwd_smem)
 
     def bwd():
         kb(BH, 32 * _ATT_BWD_WARPS, *x.qkv_args, x.kid, x.out, d, x.dout, d,
            x.lse, ptr(x.gqkv, 0), 3 * d, ptr(x.gqkv, d), 3 * d,
            ptr(x.gqkv, 2 * d), 3 * d, ptr(x.gb, 0), ptr(x.gb, d),
-           ptr(x.gb, 2 * d), x.H, 0, np.uint32(7), p, x.alpha,
+           ptr(x.gb, 2 * d), x.H, 0, x.seed, p, x.alpha,
            shared_mem=bwd_smem)
     return median_time(fwd, reps, iters), median_time(bwd, reps, iters)
 
@@ -115,15 +119,15 @@ def bench_flash(x, causal, p, reps, iters, cfg):
 
     def fwd():
         kf(qgrid, 32 * cfg["NWF"], *x.qkv_args, x.kid, x.out, d, x.lse, x.H, 0,
-           np.uint32(7), p, x.alpha, shared_mem=fwd_smem)
+           x.seed, p, x.alpha, shared_mem=fwd_smem)
 
     def bwd():
         kq(qgrid, 32 * cfg["NWF"], *x.qkv_args, x.kid, x.out, d, x.dout, d,
            x.lse, ptr(x.gqkv, 0), 3 * d, ptr(x.gb, 0), x.D, x.H, 0,
-           np.uint32(7), p, x.alpha, shared_mem=fwd_smem)
+           x.seed, p, x.alpha, shared_mem=fwd_smem)
         kkv(kgrid, 32 * cfg["NWK"], *x.qkv_args, x.kid, x.dout, d, x.lse, x.D,
             ptr(x.gqkv, d), 3 * d, ptr(x.gqkv, 2 * d), 3 * d,
-            ptr(x.gb, d), ptr(x.gb, 2 * d), x.H, 0, np.uint32(7), p, x.alpha,
+            ptr(x.gb, d), ptr(x.gb, 2 * d), x.H, 0, x.seed, p, x.alpha,
             shared_mem=kv_smem)
     return median_time(fwd, reps, iters), median_time(bwd, reps, iters)
 
