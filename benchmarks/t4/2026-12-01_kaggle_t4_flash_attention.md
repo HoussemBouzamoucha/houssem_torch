@@ -65,3 +65,33 @@ us = fwd + bwd sum. d_k 64 at 64,4,4,64, d_k 128 at 32,4,4,32.
 | 128 | 256 | 1 | – | **1.39×** | 0.94× | – | 1.18× |
 
 – : BK 64 at d_k 128 does not fit in shared memory.
+
+## One-pass (FlashAttention-2 atomic) backward vs split backward
+
+Run at commit `9c77820`: `flash_bwd_pre` + `flash_bwd_atomic` +
+`flash_bwd_post` (S and P computed once over key blocks, dQ added to an
+fp32 buffer with atomics) against the split `flash_bwd_q` + `flash_bwd_kv`
+(S and P recomputed in both, no atomics), same forward, interleaved.
+
+At the default tiles 32,4,4,32 the one-pass backward loses at d_k 64
+(0.71-0.91x of split, forward + backward) and ties at d_k 128 (0.95-1.04x).
+Each at its best tiling (atomic 32,4,4,16 vs split 32,4,4,32), us fwd + bwd:
+
+| d_k | L | causal | split | atomic | atomic vs split |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 128 | 0 | 724 | 707 | 1.02× |
+| 64 | 128 | 1 | 592 | 598 | 0.99× |
+| 64 | 256 | 0 | 1059 | 1049 | 1.01× |
+| 64 | 256 | 1 | 748 | 805 | 0.93× |
+| 128 | 128 | 0 | 877 | 852 | 1.03× |
+| 128 | 128 | 1 | 713 | 674 | 1.06× |
+| 128 | 256 | 0 | 1277 | 1200 | 1.06× |
+| 128 | 256 | 1 | 871 | 869 | 1.00× |
+
+A draw (−7% … +6%), and d_k 128 non-causal still trails torch. The limit on
+the T4 is shared memory per block, not the recomputation: the dS^T tile
+takes the d_k 64 kernel from ~28 KB to 34 KB, i.e. from two blocks per SM
+to one, which is where it loses most; with BQ 16 (27 KB) it is back to two
+and ties. At d_k 128 both kernels run one block per SM. The atomics also
+make dQ non-deterministic. Decision: the split backward stays the default;
+the one-pass kernels stay as a tested experiment, not wired into TrainStep.
