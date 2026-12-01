@@ -16,8 +16,8 @@ pytestmark = pytest.mark.skipif(not driver.is_available(),
                                 reason="needs CuPy and a CUDA GPU")
 
 from houssem_torch.backends.cuda.train_step import (  # noqa: E402
-    _SOURCE, _ATT_BWD_WARPS, _ATT_WARPS, _pad16, attn_smem, flash_config,
-    flash_smem)
+    _SOURCE, _ATT_BWD_WARPS, _ATT_WARPS, _pad16, attn_smem, flash_atomic_smem,
+    flash_config, flash_smem)
 
 MASK_VALUE = -1e9
 PAD = 0
@@ -259,4 +259,49 @@ def test_flash_attention_matches_reference(case, tiles):
          ptr(dkv_b), 2 * d, ptr(dkv_b, d), 2 * d,
          ptr(dbkv) if dbkv else None, ptr(dbkv, d) if dbkv else None,
          H, PAD, seed, p, alpha, shared_mem=kv_smem)
+    check_backward(dq_b, dkv_b, dbq, dbkv, ref, d, with_bias)
+
+
+ATOMIC_TILES = {"default": None,
+                "small": dict(BK=16, NWF=2, NWK=2, BQ=16),
+                "wide": dict(BK=32, NWF=4, NWK=8, BQ=32)}
+
+
+@pytest.mark.parametrize("tiles", ATOMIC_TILES)
+@pytest.mark.parametrize("case", FLASH_CASES)
+def test_flash_atomic_backward_matches_reference(case, tiles):
+    """FlashAttention-2's one-pass backward (dQ added with atomics):
+    flash_bwd_pre, flash_bwd_atomic, flash_bwd_post after flash_fwd."""
+    B, H, LQ, LK, DK, causal, p, with_bias = FLASH_CASES[case]
+    dev, ref = make_case(*FLASH_CASES[case])
+    d, seed, alpha, qkv_args = dev["d"], dev["seed"], dev["alpha"], dev["qkv_args"]
+    cfg = ATOMIC_TILES[tiles] or flash_config(DK)
+    defs = dict(USE_HALF=1, ATT=1, FLASH=1, AQ=LQ, AK=LK, AQP=_pad16(LQ),
+                AKP=_pad16(LK), DK=DK, CAUSAL=causal, **cfg)
+    kf_, kpre, ka_, kpost = (driver.compile_kernel(_SOURCE, n, defs) for n in (
+        "flash_fwd", "flash_bwd_pre", "flash_bwd_atomic", "flash_bwd_post"))
+    fwd_smem, _, _ = flash_smem(DK, cfg)
+    a_smem, _ = flash_atomic_smem(DK, cfg)
+    kf_.set_max_dynamic_shared(fwd_smem)
+    ka_.set_max_dynamic_shared(a_smem)
+
+    out = driver.zeros((B * LQ, d), np.float16)
+    glse = driver.zeros(2 * B * H * LQ, np.float32)
+    kf_((-(-LQ // (16 * cfg["NWF"])), B * H), 32 * cfg["NWF"], *qkv_args,
+        dev["gkid"], out, d, glse, H, PAD, seed, p, alpha, shared_mem=fwd_smem)
+    check_forward(out, glse, ref, B, H, LQ)
+
+    dq_b, dkv_b, dbq, dbkv = grad_buffers(B, LQ, LK, d, with_bias)
+    D = driver.zeros(B * H * LQ, np.float32)
+    dqacc = driver.from_numpy(np.full((B * LQ, d), np.nan, np.float32))  # pre zeroes it
+    ptr = driver.ptr
+    rows = B * LQ
+    kpre(-(-rows * H // 4), 128, out, d, dev["gdout"], d, D, dqacc, d, H, rows)
+    ka_((-(-LK // (16 * cfg["NWK"])), B * H), 32 * cfg["NWK"], *qkv_args,
+        dev["gkid"], dev["gdout"], d, glse, D, dqacc, d,
+        ptr(dkv_b), 2 * d, ptr(dkv_b, d), 2 * d,
+        ptr(dbkv) if dbkv else None, ptr(dbkv, d) if dbkv else None,
+        H, PAD, seed, p, alpha, shared_mem=a_smem)
+    kpost((-(-rows // 32), -(-d // 256)), 128, dqacc, d, dq_b, d,
+          dbq if dbq else None, rows, d)
     check_backward(dq_b, dkv_b, dbq, dbkv, ref, d, with_bias)

@@ -1700,6 +1700,244 @@ extern "C" __global__ void __launch_bounds__(NWK * 32) flash_bwd_kv(
         }
     }
 }
+
+// ---- Backward in one pass over key blocks (original FlashAttention-2) ----
+// The split backward above (flash_bwd_q + flash_bwd_kv) recomputes S and P
+// in both kernels so that no two blocks write the same row. This variant
+// computes them once, in flash_bwd_atomic, and adds dQ into an fp32
+// accumulator with atomics:
+//   flash_bwd_pre     D = rowsum(dO * O) -> Dg, and zeroes dqacc
+//   flash_bwd_atomic  grid as flash_bwd_kv: dK, dV as there; per query tile
+//                     the block's dS^T goes to shared memory and the tile's
+//                     dQ += a dS K (summed over the block's keys first, one
+//                     atomicAdd per query row and column per block)
+//   flash_bwd_post    dq = dqacc in fp16, and its bias gradient dqb
+// dqacc is (B*AQ rows, stride dqas) fp32, head h at column h*DK.
+
+// One warp per (row, head): blockDim a multiple of 32, B*AQ*H warps.
+extern "C" __global__ void flash_bwd_pre(
+        const __half* __restrict__ o, int os, const __half* __restrict__ dout, int dos,
+        float* __restrict__ Dg, float* __restrict__ dqacc, int dqas, int H, int rows) {
+    int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (w >= rows * H) return;
+    int r = w / H, h = w % H, b = r / AQ, i = r % AQ;
+    const __half2* po = reinterpret_cast<const __half2*>(o + (size_t)r * os + h * DK);
+    const __half2* pd = reinterpret_cast<const __half2*>(dout + (size_t)r * dos + h * DK);
+    float acc = 0.f;
+    for (int c = lane; c < DK / 2; c += 32) {
+        float2 of = __half22float2(po[c]), df = __half22float2(pd[c]);
+        acc += of.x * df.x + of.y * df.y;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) Dg[(size_t)(b * H + h) * AQ + i] = acc;
+    float* z = dqacc + (size_t)r * dqas + h * DK;
+    for (int c = lane; c < DK; c += 32) z[c] = 0.f;
+}
+
+// grid (ceil(rows / 32), ceil(d / 256)), 128 threads: each thread converts
+// two columns of 32 rows and adds their sums to dqb (if given).
+extern "C" __global__ void flash_bwd_post(
+        const float* __restrict__ dqacc, int dqas, __half* __restrict__ dq, int dqs,
+        float* __restrict__ dqb, int rows, int d) {
+    int c = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
+    if (c >= d) return;
+    int r0 = blockIdx.x * 32, r1 = min(rows, r0 + 32);
+    float s0 = 0.f, s1 = 0.f;
+    for (int r = r0; r < r1; ++r) {
+        float2 x = *reinterpret_cast<const float2*>(dqacc + (size_t)r * dqas + c);
+        *reinterpret_cast<__half2*>(dq + (size_t)r * dqs + c) = __floats2half2_rn(x.x, x.y);
+        s0 += x.x;
+        s1 += x.y;
+    }
+    if (dqb) {
+        atomicAdd(dqb + c, s0);
+        atomicAdd(dqb + c + 1, s1);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(NWK * 32) flash_bwd_atomic(
+        const __half* __restrict__ q, int qs, const __half* __restrict__ qb,
+        const __half* __restrict__ k, int ks, const __half* __restrict__ kb,
+        const __half* __restrict__ v, int vs, const __half* __restrict__ vb,
+        const int* __restrict__ kid,
+        const __half* __restrict__ dout, int dos, const float* __restrict__ lse,
+        const float* __restrict__ Dg, float* __restrict__ dqacc, int dqas,
+        __half* __restrict__ dk, int dks, __half* __restrict__ dv, int dvs,
+        float* __restrict__ dkb, float* __restrict__ dvb,
+        int H, int pad_id, const unsigned* __restrict__ seedp, float p, float alpha) {
+    const unsigned seed = seedp ? *seedp : 0u;
+    constexpr int NTHR = NWK * 32, KBL = NWK * 16;
+    constexpr int LDT = BQ + 8;                 // sdST row stride (halves)
+    // dQ of a query tile: QG groups of 16 queries x SPL head-dim slices.
+    constexpr int QG = BQ / 16;
+    constexpr int SPL = NWK / QG >= 8 && NT_D % 8 == 0 ? 8
+                      : NWK / QG >= 4 && NT_D % 4 == 0 ? 4
+                      : NWK / QG >= 2 && NT_D % 2 == 0 ? 2 : 1;
+    constexpr int NDQ = NT_D / SPL;
+    extern __shared__ __align__(16) unsigned char smem[];
+    __half* sK = reinterpret_cast<__half*>(smem);
+    __half* sV = sK + KBL * LDS;
+    __half* sQ = sV + KBL * LDS;
+    __half* sdO = sQ + BQ * LDS;
+    __half* sdST = sdO + BQ * LDS;              // [KBL keys][BQ queries]
+    __shared__ int kst[KBL];
+    __shared__ float sM[BQ], sL[BQ], sD[BQ];
+    __shared__ float s_bias[2][DK];
+    int bh = blockIdx.y, b = bh / H, h = bh % H;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    int kblk = blockIdx.x * KBL, n0 = kblk + warp * 16;
+    int kr0 = n0 + g, kr1 = kr0 + 8;
+    bool active = n0 < AK;
+    {
+        Stage<KBL, NTHR> stK, stV;
+        fetch_rows<KBL, NTHR>(stK, k, ks, AK, b, h, kblk);
+        fetch_rows<KBL, NTHR>(stV, v, vs, AK, b, h, kblk);
+        load_key_tile(kst, kid, b, pad_id, kblk, KBL);
+        for (int i = threadIdx.x; i < 2 * DK; i += NTHR) (&s_bias[0][0])[i] = 0.f;
+        put_rows<KBL, NTHR>(sK, stK, kb, h, AK, kblk);
+        put_rows<KBL, NTHR>(sV, stV, vb, h, AK, kblk);
+    }
+    const __half* sKw = sK + warp * 16 * LDS;
+    const __half* sVw = sV + warp * 16 * LDS;
+    __half* sdw = sdST + warp * 16 * LDT;
+    float dva[NT_D][4], dka[NT_D][4];
+#pragma unroll
+    for (int nd = 0; nd < NT_D; ++nd) {
+        dva[nd][0] = dva[nd][1] = dva[nd][2] = dva[nd][3] = 0.f;
+        dka[nd][0] = dka[nd][1] = dka[nd][2] = dka[nd][3] = 0.f;
+    }
+#if CAUSAL
+    const int qstart = kblk / BQ * BQ;
+#else
+    const int qstart = 0;
+#endif
+    for (int q0 = qstart; q0 < AQ; q0 += BQ) {
+        Stage<BQ, NTHR> stQ, stO;
+        fetch_rows<BQ, NTHR>(stQ, q, qs, AQ, b, h, q0);
+        fetch_rows<BQ, NTHR>(stO, dout, dos, AQ, b, h, q0);
+        __syncthreads();                       // previous tile (and its dQ) consumed
+        for (int i = threadIdx.x; i < BQ; i += NTHR) {
+            int r = q0 + i;
+            bool ok = r < AQ;
+            sM[i] = ok ? lse[2 * ((size_t)bh * AQ + r)] : 0.f;
+            sL[i] = ok ? lse[2 * ((size_t)bh * AQ + r) + 1] : 0.f;
+            sD[i] = ok ? Dg[(size_t)bh * AQ + r] : 0.f;
+        }
+        put_rows<BQ, NTHR>(sQ, stQ, qb, h, AQ, q0);
+        put_rows<BQ, NTHR>(sdO, stO, nullptr, h, AQ, q0);
+        __syncthreads();
+        bool work = active;
+#if CAUSAL
+        if (q0 + BQ - 1 < n0) work = false;    // all queries before all 16 keys
+#endif
+        if (work) {
+#pragma unroll 1
+            for (int j = 0; j < BQ / 8; ++j) {
+                unsigned bq[NT_D], bo[NT_D];
+                ldsm_b<NT_D, false>(bq, sQ + 8 * j * LDS, LDS);
+                ldsm_b<NT_D, false>(bo, sdO + 8 * j * LDS, LDS);
+                float st[4] = {0.f, 0.f, 0.f, 0.f}, dpt[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int kk = 0; kk < NT_D; kk += 2) {
+                    unsigned a[2][2];
+                    ldsm_a<2>(a, sKw + 8 * kk, LDS);
+                    mma16816(st, a[0][0], a[0][1], bq[kk]);
+                    mma16816(st, a[1][0], a[1][1], bq[kk + 1]);
+                    ldsm_a<2>(a, sVw + 8 * kk, LDS);
+                    mma16816(dpt, a[0][0], a[0][1], bo[kk]);
+                    mma16816(dpt, a[1][0], a[1][1], bo[kk + 1]);
+                }
+                float pd[4], ds[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    int ql = 8 * j + 2 * t + (e & 1), qc = q0 + ql;
+                    int kl = warp * 16 + g + (e >= 2 ? 8 : 0), kr = kblk + kl;
+                    int ksx = kst[kl];
+                    bool valid = qc < AQ && ksx != 2;
+                    float x = ksx == 1 ? MASK_VALUE : st[e] * alpha;
+#if CAUSAL
+                    if (kr > qc) x = -INFINITY;
+#endif
+                    float pr = valid ? __expf((x - sM[ql]) - sL[ql]) : 0.f;
+                    float m = valid ? drop_mult(seed, (unsigned)(((size_t)bh * AQ + qc) * AK + kr), p)
+                                    : 0.f;
+                    ds[e] = (valid && ksx != 1) ? pr * (m * dpt[e] - sD[ql]) : 0.f;
+                    pd[e] = pr * m;
+                }
+                unsigned ap0 = pack2f(pd[0], pd[1]), ap1 = pack2f(pd[2], pd[3]);
+                unsigned as0 = pack2f(ds[0], ds[1]), as1 = pack2f(ds[2], ds[3]);
+                // dS^T rows g, g+8 (keys) x cols 8j+2t, +1 (queries), for dQ
+                *reinterpret_cast<unsigned*>(sdw + g * LDT + 8 * j + 2 * t) = as0;
+                *reinterpret_cast<unsigned*>(sdw + (g + 8) * LDT + 8 * j + 2 * t) = as1;
+                unsigned bt[NT_D];
+                ldsm_b<NT_D, true>(bt, sdO + 8 * j * LDS, LDS);
+#pragma unroll
+                for (int nd = 0; nd < NT_D; ++nd) mma16816(dva[nd], ap0, ap1, bt[nd]);
+                ldsm_b<NT_D, true>(bt, sQ + 8 * j * LDS, LDS);
+#pragma unroll
+                for (int nd = 0; nd < NT_D; ++nd) mma16816(dka[nd], as0, as1, bt[nd]);
+            }
+        } else {
+            for (int i = lane; i < 16 * BQ / 2; i += 32) {
+                int r = i / (BQ / 2), c = (i % (BQ / 2)) * 2;
+                *reinterpret_cast<unsigned*>(sdw + r * LDT + c) = 0u;
+            }
+        }
+        __syncthreads();                       // the block's dS^T of this tile
+        // dQ[q0 + m0 .. +15, slice] += alpha * dS (16 x KBL) K (KBL x slice)
+        for (int it = warp; it < QG * SPL; it += NWK) {
+            int m0 = (it % QG) * 16, d0 = (it / QG) * NDQ;
+            float acc[NDQ][4];
+#pragma unroll
+            for (int i = 0; i < NDQ; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+#pragma unroll 1
+            for (int k0 = 0; k0 < KBL; k0 += 16) {
+                unsigned a[2][2];
+                ldsm_at<2>(a, sdST + k0 * LDT + m0, LDT);
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    unsigned bf[NDQ];
+                    ldsm_b<NDQ, true>(bf, sK + (k0 + 8 * kk) * LDS + 8 * d0, LDS);
+#pragma unroll
+                    for (int i = 0; i < NDQ; ++i) mma16816(acc[i], a[kk][0], a[kk][1], bf[i]);
+                }
+            }
+            int qr0 = q0 + m0 + g, qr1 = qr0 + 8;
+#pragma unroll
+            for (int i = 0; i < NDQ; ++i) {
+                int c = h * DK + 8 * (d0 + i) + 2 * t;
+                if (qr0 < AQ) {
+                    float* dst = dqacc + (size_t)(b * AQ + qr0) * dqas + c;
+                    atomicAdd(dst, acc[i][0] * alpha);
+                    atomicAdd(dst + 1, acc[i][1] * alpha);
+                }
+                if (qr1 < AQ) {
+                    float* dst = dqacc + (size_t)(b * AQ + qr1) * dqas + c;
+                    atomicAdd(dst, acc[i][2] * alpha);
+                    atomicAdd(dst + 1, acc[i][3] * alpha);
+                }
+            }
+        }
+    }
+    if (active) {
+#pragma unroll
+        for (int nd = 0; nd < NT_D; ++nd)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) dka[nd][e] *= alpha;
+        store_rows<NT_D>(dv, dvs, b, AK, h * DK, dva, kr0, kr1, t, 1.f);
+        store_rows<NT_D>(dk, dks, b, AK, h * DK, dka, kr0, kr1, t, 1.f);
+        bool w0 = kr0 < AK, w1 = kr1 < AK;
+        if (dkb) add_col_sums<NT_D>(s_bias[0], dka, w0, w1, t);
+        if (dvb) add_col_sums<NT_D>(s_bias[1], dva, w0, w1, t);
+    }
+    if (dkb || dvb) {
+        __syncthreads();
+        for (int c = threadIdx.x; c < DK; c += NTHR) {
+            if (dkb) atomicAdd(dkb + h * DK + c, s_bias[0][c]);
+            if (dvb) atomicAdd(dvb + h * DK + c, s_bias[1][c]);
+        }
+    }
+}
 #endif  // FLASH
 #endif  // ATT
 

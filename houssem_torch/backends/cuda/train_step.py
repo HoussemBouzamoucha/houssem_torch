@@ -113,6 +113,15 @@ def flash_smem(dk, cfg):
     return fwd, kv, static
 
 
+def flash_atomic_smem(dk, cfg):
+    """(dynamic, static) shared bytes of flash_bwd_atomic: flash_bwd_kv's
+    tiles plus the block's dS^T of one query tile."""
+    _, kv, _ = flash_smem(dk, cfg)
+    dyn = kv + 2 * 16 * cfg["NWK"] * (cfg["BQ"] + 8)
+    static = 64 * cfg["NWK"] + 12 * cfg["BQ"] + 8 * dk
+    return dyn, static
+
+
 @dataclass
 class _AttnKernels:
     """Fused attention kernels of one (queries, keys, causal) shape.

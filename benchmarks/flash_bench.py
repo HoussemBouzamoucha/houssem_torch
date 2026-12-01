@@ -6,7 +6,10 @@ Q/K/V bias gradients on. The batch keeps B*L ~ TOKENS rows, so every
 length does about the same projection work in a real step. Per shape and
 causal mode: forward and backward time (median of several runs) of
   whole   attn_fwd / attn_bwd (only where a head fits in shared memory)
-  flash   flash_fwd / flash_bwd_q + flash_bwd_kv
+  flash   flash_fwd / flash_bwd_q + flash_bwd_kv (split backward: S and P
+          recomputed in both kernels, no atomics)
+  atomic  flash_fwd / flash_bwd_pre + flash_bwd_atomic + flash_bwd_post
+          (FlashAttention-2's one-pass backward, dQ added with atomics)
   torch   F.scaled_dot_product_attention on (B, H, L, DK) tensors with a
           boolean mask (its memory-efficient kernel on the T4); torch gets
           heads already split and no bias add, a slight edge.
@@ -34,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # run from anywher
 from houssem_torch.backends.cuda import driver  # noqa: E402
 from houssem_torch.backends.cuda.train_step import (  # noqa: E402
     _ATT_BWD_WARPS, _ATT_QREG, _ATT_WARPS, _SMEM_LIMIT, _SOURCE, _pad16,
-    attn_smem, flash_config, flash_smem)
+    attn_smem, flash_atomic_smem, flash_config, flash_smem)
 
 
 def driver_time(fn, iters):
@@ -142,6 +145,7 @@ class Inputs:
         self.D = driver.zeros(B * H * L, np.float32)
         self.gqkv = driver.zeros((B * L, 3 * d), np.float16)
         self.gb = driver.zeros(3 * d)
+        self.dqacc = driver.zeros((B * L, d), np.float32)
         ptr = driver.ptr
         self.qkv_args = [ptr(self.qkv, 0), 3 * d, ptr(self.bias, 0),
                          ptr(self.qkv, d), 3 * d, ptr(self.bias, d),
@@ -210,6 +214,39 @@ def bench_flash(x, causal, p, cfg):
             shared_mem=kv_smem)
     tag = ",".join(str(cfg[k]) for k in ("BK", "NWF", "NWK", "BQ"))
     return Contender(f"flash[{tag}]", fwd, bwd)
+
+
+def bench_atomic(x, causal, p, cfg):
+    L, DK, d = x.L, x.DK, x.d
+    fwd_smem, _, f_static = flash_smem(DK, cfg)
+    a_smem, a_static = flash_atomic_smem(DK, cfg)
+    if max(fwd_smem + f_static, a_smem + a_static) > _SMEM_LIMIT:
+        return None
+    defs = dict(USE_HALF=1, ATT=1, FLASH=1, AQ=L, AK=L, AQP=_pad16(L),
+                AKP=_pad16(L), DK=DK, CAUSAL=causal, **cfg)
+    kf, kpre, ka, kpost = (driver.compile_kernel(_SOURCE, n, defs) for n in (
+        "flash_fwd", "flash_bwd_pre", "flash_bwd_atomic", "flash_bwd_post"))
+    kf.set_max_dynamic_shared(fwd_smem)
+    ka.set_max_dynamic_shared(a_smem)
+    ptr, BH, rows = driver.ptr, x.B * x.H, x.B * L
+    qgrid = (-(-L // (16 * cfg["NWF"])), BH)
+    kgrid = (-(-L // (16 * cfg["NWK"])), BH)
+
+    def fwd():
+        kf(qgrid, 32 * cfg["NWF"], *x.qkv_args, x.kid, x.out, d, x.lse, x.H, 0,
+           x.seed, p, x.alpha, shared_mem=fwd_smem)
+
+    def bwd():
+        kpre(-(-rows * x.H // 4), 128, x.out, d, x.dout, d, x.D, x.dqacc, d,
+             x.H, rows)
+        ka(kgrid, 32 * cfg["NWK"], *x.qkv_args, x.kid, x.dout, d, x.lse, x.D,
+           x.dqacc, d, ptr(x.gqkv, d), 3 * d, ptr(x.gqkv, 2 * d), 3 * d,
+           ptr(x.gb, d), ptr(x.gb, 2 * d), x.H, 0, x.seed, p, x.alpha,
+           shared_mem=a_smem)
+        kpost((-(-rows // 32), -(-d // 256)), 128, x.dqacc, d, ptr(x.gqkv, 0),
+              3 * d, ptr(x.gb, 0), rows, d)
+    tag = ",".join(str(cfg[k]) for k in ("BK", "NWF", "NWK", "BQ"))
+    return Contender(f"atomic[{tag}]", fwd, bwd)
 
 
 def bench_torch(x, causal, p):
@@ -287,7 +324,8 @@ def main():
                 whole = bench_whole(x, causal, a.p)
                 tch = bench_torch(x, causal, a.p)
                 flashes = [(cfg, bench_flash(x, causal, a.p, cfg)) for cfg in cfgs]
-                runs = [c for c in [whole, tch] + [f for _, f in flashes] if c]
+                atomics = [(cfg, bench_atomic(x, causal, a.p, cfg)) for cfg in cfgs]
+                runs = [c for c in [whole, tch] + [f for _, f in flashes + atomics] if c]
                 before = gpu_state()
                 run_interleaved(runs, a.reps, a.iters)
                 after = gpu_state()
@@ -295,14 +333,18 @@ def main():
                       f"gpu {before} -> {after}")
                 print(f"    whole {fmt(whole and whole.median())}"
                       f" | torch {fmt(tch and tch.median())}")
-                for cfg, f in flashes:
+                for (cfg, f), (_, at) in zip(flashes, atomics):
                     tag = ",".join(str(cfg[k]) for k in ("BK", "NWF", "NWK", "BQ"))
-                    vs = ""
-                    if f and tch:
-                        ratio = tch.sums() / f.sums()
-                        vs = (f"  ({np.median(ratio):.2f}x vs torch, "
-                              f"range {ratio.min():.2f}-{ratio.max():.2f})")
-                    print(f"    flash[{tag}] {fmt(f and f.median())}{vs}")
+                    for name, c in (("flash ", f), ("atomic", at)):
+                        vs = ""
+                        if c and tch:
+                            ratio = tch.sums() / c.sums()
+                            vs = (f"  ({np.median(ratio):.2f}x vs torch, "
+                                  f"range {ratio.min():.2f}-{ratio.max():.2f})")
+                        if name == "atomic" and c and f:
+                            sp = f.sums() / c.sums()
+                            vs += f"  [{np.median(sp):.2f}x vs split]"
+                        print(f"    {name}[{tag}] {fmt(c and c.median())}{vs}")
     print(f"end: {gpu_state()}")
 
 
