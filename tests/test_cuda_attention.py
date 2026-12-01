@@ -16,7 +16,8 @@ pytestmark = pytest.mark.skipif(not driver.is_available(),
                                 reason="needs CuPy and a CUDA GPU")
 
 from houssem_torch.backends.cuda.train_step import (  # noqa: E402
-    _SOURCE, _ATT_BWD_WARPS, _ATT_WARPS, _pad16, attn_smem, flash_atomic_smem,
+    _SMEM_LIMIT, _SOURCE, _ATT_BWD_WARPS, _ATT_WARPS, _pad16, attn_smem,
+    flash_atomic_smem,
     flash_config, flash_smem)
 
 MASK_VALUE = -1e9
@@ -276,12 +277,14 @@ def test_flash_atomic_backward_matches_reference(case, tiles):
     dev, ref = make_case(*FLASH_CASES[case])
     d, seed, alpha, qkv_args = dev["d"], dev["seed"], dev["alpha"], dev["qkv_args"]
     cfg = ATOMIC_TILES[tiles] or flash_config(DK)
+    a_smem, a_static = flash_atomic_smem(DK, cfg)
+    if a_smem + a_static > _SMEM_LIMIT:
+        pytest.skip(f"tiles {cfg} need {a_smem + a_static} B of shared memory at d_k {DK}")
     defs = dict(USE_HALF=1, ATT=1, FLASH=1, AQ=LQ, AK=LK, AQP=_pad16(LQ),
                 AKP=_pad16(LK), DK=DK, CAUSAL=causal, **cfg)
     kf_, kpre, ka_, kpost = (driver.compile_kernel(_SOURCE, n, defs) for n in (
         "flash_fwd", "flash_bwd_pre", "flash_bwd_atomic", "flash_bwd_post"))
     fwd_smem, _, _ = flash_smem(DK, cfg)
-    a_smem, _ = flash_atomic_smem(DK, cfg)
     kf_.set_max_dynamic_shared(fwd_smem)
     ka_.set_max_dynamic_shared(a_smem)
 
