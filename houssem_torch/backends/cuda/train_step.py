@@ -90,12 +90,13 @@ def flash_config(dk):
     """Tile sizes of the streamed (flash) attention kernels for head size
     dk: BK keys per tile and NWF warps per block (forward, dQ), NWK warps
     (16 keys each) per block and BQ queries per tile (dK / dV).
-    HT_FLASH_CFG="BK,NWF,NWK,BQ" overrides them (tuning runs)."""
+    HT_FLASH_CFG="BK,NWF,NWK,BQ" overrides them (tuning runs).
+    32,4,4,32 is the fastest tiling measured for head sizes 64 and 128
+    (T4, benchmarks/flash_bench.py, 2026-12-01: 15-28% faster than
+    64,4,4,64 at d_k 64)."""
     env = os.environ.get("HT_FLASH_CFG")
     if env:
         bk, nwf, nwk, bq = (int(x) for x in env.split(","))
-    elif dk <= 64:
-        bk, nwf, nwk, bq = 64, 4, 4, 64
     else:
         bk, nwf, nwk, bq = 32, 4, 4, 32
     return dict(BK=bk, NWF=nwf, NWK=nwk, BQ=bq)
