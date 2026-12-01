@@ -11,6 +11,12 @@ causal mode: forward and backward time (median of several runs) of
           boolean mask (its memory-efficient kernel on the T4); torch gets
           heads already split and no bias add, a slight edge.
 
+The contenders take turns inside every repetition (whole, torch, flash...,
+then again), so a GPU that slows down (the T4 drops its clock when hot or at
+its power cap) slows all of them alike; "vs torch" is the median of the
+per-repetition ratios. Before and after each shape the script prints the SM
+clock, temperature, power draw and any active throttle reasons (nvidia-smi).
+
     python benchmarks/flash_bench.py
     python benchmarks/flash_bench.py --L 128,256 --DK 128
     python benchmarks/flash_bench.py --cfgs "64,4,4,64;32,4,4,32;32,4,2,32"
@@ -31,18 +37,91 @@ from houssem_torch.backends.cuda.train_step import (  # noqa: E402
     attn_smem, flash_config, flash_smem)
 
 
-def median_time(fn, reps, iters):
-    for _ in range(3):
+def driver_time(fn, iters):
+    """ms per call of fn, timed with CUDA events on our stream."""
+    t = driver.Timer()
+    t.start()
+    for _ in range(iters):
         fn()
+    return t.stop() / iters
+
+
+class Contender:
+    """One implementation at one shape: fwd and bwd callables and how to
+    time them. split_bwd: bwd runs forward + backward, so its time minus the
+    forward's is the backward (torch autograd)."""
+
+    def __init__(self, name, fwd, bwd, timer=driver_time, split_bwd=False):
+        self.name, self.fwd, self.bwd = name, fwd, bwd
+        self.timer, self.split_bwd = timer, split_bwd
+        self.runs = []                       # (fwd ms, bwd ms) per repetition
+
+    def warm(self):
+        for _ in range(3):
+            self.fwd()
+            self.bwd()
+
+    def measure(self, iters):
+        f = self.timer(self.fwd, iters)
+        b = self.timer(self.bwd, iters)
+        self.runs.append((f, b - f if self.split_bwd else b))
+
+    def median(self):
+        r = np.array(self.runs)
+        return float(np.median(r[:, 0])), float(np.median(r[:, 1]))
+
+    def sums(self):
+        return np.array([f + b for f, b in self.runs])
+
+
+def run_interleaved(contenders, reps, iters):
+    for c in contenders:
+        c.warm()
     driver.synchronize()
-    times = []
     for _ in range(reps):
-        t = driver.Timer()
-        t.start()
-        for _ in range(iters):
-            fn()
-        times.append(t.stop() / iters)
-    return float(np.median(times))
+        for c in contenders:
+            c.measure(iters)
+
+
+_REASONS = {0x2: "app-clocks", 0x4: "power-cap", 0x8: "hw-slowdown",
+            0x20: "sw-thermal", 0x40: "hw-thermal", 0x80: "power-brake"}
+
+
+def gpu_state():
+    """'1590MHz 62C 68W' plus active throttle reasons, from nvidia-smi
+    (empty if it is unavailable)."""
+    import subprocess
+    for reasons in ("clocks_event_reasons.active", "clocks_throttle_reasons.active"):
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "-i", "0", "--format=csv,noheader,nounits",
+                 f"--query-gpu=clocks.sm,temperature.gpu,power.draw,{reasons}"],
+                capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        if out.returncode == 0:
+            break
+    else:
+        return ""
+    clk, temp, power, mask = (v.strip() for v in out.stdout.strip().split(","))
+    try:
+        bits = int(mask, 16)
+        why = [n for b, n in _REASONS.items() if bits & b]
+    except ValueError:
+        why = []
+    power = f"{float(power):.0f}W" if power.replace(".", "", 1).isdigit() else power
+    return f"{clk}MHz {temp}C {power}" + (f" [{','.join(why)}]" if why else "")
+
+
+def gpu_max_clock():
+    import subprocess
+    try:
+        out = subprocess.run(["nvidia-smi", "-i", "0", "--format=csv,noheader,nounits",
+                              "--query-gpu=clocks.max.sm"],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() if out.returncode == 0 else "?"
+    except (OSError, subprocess.TimeoutExpired):
+        return "?"
 
 
 class Inputs:
@@ -74,7 +153,7 @@ class Inputs:
         self.seed = ptr(self.seed_buf, 0)
 
 
-def bench_whole(x, causal, p, reps, iters):
+def bench_whole(x, causal, p):
     L, DK, d = x.L, x.DK, x.d
     fwd_smem, bwd_smem, static = attn_smem(L, L, DK)
     if bwd_smem + static > _SMEM_LIMIT:
@@ -98,10 +177,10 @@ def bench_whole(x, causal, p, reps, iters):
            ptr(x.gqkv, 2 * d), 3 * d, ptr(x.gb, 0), ptr(x.gb, d),
            ptr(x.gb, 2 * d), x.H, 0, x.seed, p, x.alpha,
            shared_mem=bwd_smem)
-    return median_time(fwd, reps, iters), median_time(bwd, reps, iters)
+    return Contender("whole", fwd, bwd)
 
 
-def bench_flash(x, causal, p, reps, iters, cfg):
+def bench_flash(x, causal, p, cfg):
     L, DK, d = x.L, x.DK, x.d
     fwd_smem, kv_smem, static = flash_smem(DK, cfg)
     if max(fwd_smem, kv_smem) + static > _SMEM_LIMIT:
@@ -129,10 +208,11 @@ def bench_flash(x, causal, p, reps, iters, cfg):
             ptr(x.gqkv, d), 3 * d, ptr(x.gqkv, 2 * d), 3 * d,
             ptr(x.gb, d), ptr(x.gb, 2 * d), x.H, 0, x.seed, p, x.alpha,
             shared_mem=kv_smem)
-    return median_time(fwd, reps, iters), median_time(bwd, reps, iters)
+    tag = ",".join(str(cfg[k]) for k in ("BK", "NWF", "NWK", "BQ"))
+    return Contender(f"flash[{tag}]", fwd, bwd)
 
 
-def bench_torch(x, causal, p, reps, iters):
+def bench_torch(x, causal, p):
     try:
         import torch
         import torch.nn.functional as F
@@ -159,22 +239,15 @@ def bench_torch(x, causal, p, reps, iters):
         o = F.scaled_dot_product_attention(q, k, v, attn_mask=keep, dropout_p=p)
         torch.autograd.grad(o, (q, k, v), dout)
 
-    def timed(fn):
-        for _ in range(3):
+    def timed(fn, iters):
+        a, b = torch.cuda.Event(True), torch.cuda.Event(True)
+        a.record()
+        for _ in range(iters):
             fn()
-        torch.cuda.synchronize()
-        times = []
-        for _ in range(reps):
-            a, b = torch.cuda.Event(True), torch.cuda.Event(True)
-            a.record()
-            for _ in range(iters):
-                fn()
-            b.record()
-            b.synchronize()
-            times.append(a.elapsed_time(b) / iters)
-        return float(np.median(times))
-    f = timed(fwd)
-    return f, timed(fwd_bwd) - f
+        b.record()
+        b.synchronize()
+        return a.elapsed_time(b) / iters
+    return Contender("torch", fwd, fwd_bwd, timer=timed, split_bwd=True)
 
 
 def parse_cfgs(text):
@@ -192,14 +265,16 @@ def main():
     ap.add_argument("--d", type=int, default=512, help="model width (H = d / DK)")
     ap.add_argument("--tokens", type=int, default=4096, help="B = tokens // L")
     ap.add_argument("--p", type=float, default=0.1)
-    ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--cfgs", default="", help="flash tiles to sweep: "
                     "'BK,NWF,NWK,BQ;...' (default: flash_config(DK))")
     a = ap.parse_args()
     info = driver.device_info()
-    print(f"{info.name}: d={a.d}, B*L~{a.tokens}, p={a.p}; times in us "
-          f"(fwd / bwd / sum)")
+    print(f"{info.name} (max SM clock {gpu_max_clock()}MHz): d={a.d}, "
+          f"B*L~{a.tokens}, p={a.p}; times in us (fwd / bwd / sum), median of "
+          f"{a.reps} interleaved repetitions of {a.iters} calls")
+    print(f"start: {gpu_state()}")
     fmt = lambda r: "-" if r is None else (  # noqa: E731
         f"{r[0] * 1e3:7.0f} /{r[1] * 1e3:7.0f} /{(r[0] + r[1]) * 1e3:7.0f}")
     for DK in (int(v) for v in a.DK.split(",")):
@@ -209,17 +284,26 @@ def main():
             B = max(1, a.tokens // L)
             x = Inputs(B, H, L, DK)
             for causal in (0, 1):
-                head = f"DK={DK:3d} L={L:4d} B={B:3d} H={H} causal={causal}"
-                whole = bench_whole(x, causal, a.p, a.reps, a.iters)
-                torch_r = bench_torch(x, causal, a.p, a.reps, a.iters)
-                print(f"{head} | whole {fmt(whole)} | torch {fmt(torch_r)}")
-                for cfg in cfgs:
-                    r = bench_flash(x, causal, a.p, a.reps, a.iters, cfg)
+                whole = bench_whole(x, causal, a.p)
+                tch = bench_torch(x, causal, a.p)
+                flashes = [(cfg, bench_flash(x, causal, a.p, cfg)) for cfg in cfgs]
+                runs = [c for c in [whole, tch] + [f for _, f in flashes] if c]
+                before = gpu_state()
+                run_interleaved(runs, a.reps, a.iters)
+                after = gpu_state()
+                print(f"DK={DK:3d} L={L:4d} B={B:3d} H={H} causal={causal} | "
+                      f"gpu {before} -> {after}")
+                print(f"    whole {fmt(whole and whole.median())}"
+                      f" | torch {fmt(tch and tch.median())}")
+                for cfg, f in flashes:
                     tag = ",".join(str(cfg[k]) for k in ("BK", "NWF", "NWK", "BQ"))
                     vs = ""
-                    if r is not None and torch_r is not None:
-                        vs = f"  ({sum(torch_r) / sum(r):.2f}x vs torch)"
-                    print(f"    flash[{tag}] {fmt(r)}{vs}")
+                    if f and tch:
+                        ratio = tch.sums() / f.sums()
+                        vs = (f"  ({np.median(ratio):.2f}x vs torch, "
+                              f"range {ratio.min():.2f}-{ratio.max():.2f})")
+                    print(f"    flash[{tag}] {fmt(f and f.median())}{vs}")
+    print(f"end: {gpu_state()}")
 
 
 if __name__ == "__main__":
