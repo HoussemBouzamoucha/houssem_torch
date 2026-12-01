@@ -86,6 +86,58 @@ def attn_smem(lq, lk, dk, qreg=_ATT_QREG):
     return fwd, bwd, static
 
 
+def flash_config(dk):
+    """Tile sizes of the streamed (flash) attention kernels for head size
+    dk: BK keys per tile and NWF warps per block (forward, dQ), NWK warps
+    (16 keys each) per block and BQ queries per tile (dK / dV).
+    HT_FLASH_CFG="BK,NWF,NWK,BQ" overrides them (tuning runs).
+    32,4,4,32 is the fastest tiling measured for head sizes 64 and 128
+    (T4, benchmarks/flash_bench.py, 2026-12-01: 15-28% faster than
+    64,4,4,64 at d_k 64)."""
+    env = os.environ.get("HT_FLASH_CFG")
+    if env:
+        bk, nwf, nwk, bq = (int(x) for x in env.split(","))
+    else:
+        bk, nwf, nwk, bq = 32, 4, 4, 32
+    return dict(BK=bk, NWF=nwf, NWK=nwk, BQ=bq)
+
+
+def flash_smem(dk, cfg):
+    """(forward / dQ, dK dV) dynamic shared bytes of the flash kernels, and
+    the largest static shared bytes among them."""
+    lds = dk + 8
+    fwd = 2 * 2 * cfg["BK"] * lds
+    kv = 2 * (2 * 16 * cfg["NWK"] + 2 * cfg["BQ"]) * lds
+    static = max(4 * cfg["BK"] + 64 * cfg["NWF"] + 4 * dk,
+                 64 * cfg["NWK"] + 12 * cfg["BQ"] + 8 * dk)
+    return fwd, kv, static
+
+
+def flash_atomic_smem(dk, cfg):
+    """(dynamic, static) shared bytes of flash_bwd_atomic: flash_bwd_kv's
+    tiles plus the block's dS^T of one query tile."""
+    _, kv, _ = flash_smem(dk, cfg)
+    dyn = kv + 2 * 16 * cfg["NWK"] * (cfg["BQ"] + 8)
+    static = 64 * cfg["NWK"] + 12 * cfg["BQ"] + 8 * dk
+    return dyn, static
+
+
+@dataclass
+class _AttnKernels:
+    """Fused attention kernels of one (queries, keys, causal) shape.
+    kind "whole": attn_fwd / attn_bwd hold the whole sequence in shared
+    memory (one block per batch·head). kind "flash": flash_fwd and
+    flash_bwd_q / flash_bwd_kv stream tiles (grid over query or key blocks)."""
+    kind: str
+    fwd: object
+    bwd: object                 # attn_bwd, or flash_bwd_q
+    fwd_smem: int
+    bwd_smem: int
+    bwd_kv: object = None       # flash_bwd_kv
+    kv_smem: int = 0
+    cfg: dict = field(default_factory=dict)
+
+
 class _Staging:
     """Two pinned host slots for small per-step uploads, used alternately.
 
@@ -157,9 +209,12 @@ class TrainStep:
                   houssem_torch.nn.clip_grad_norm.
     seed:         dropout randomness.
     init_scale, growth_interval: dynamic loss scaling (fp16 only).
-    fused_attention: use the fused tensor-core attention kernels where the
-                  shape allows (fp16, d_k divisible by 8, sequences up to
-                  ~64 tokens); False forces the unfused path everywhere.
+    fused_attention: use the fused tensor-core attention kernels (fp16,
+                  d_k a power of two from 8 to 256): the whole-sequence
+                  kernels where a head fits in shared memory (up to ~64
+                  tokens at d_k 64), the streamed flash kernels elsewhere
+                  (d_k divisible by 16, any length). "flash": the
+                  streamed kernels everywhere. False: the unfused path.
     tune_gemms:   at startup, time every cuBLAS algorithm for each of this
                   step's matrix multiply shapes and keep the fastest (one
                   extra forward + backward; choices are shared process-wide).
@@ -195,7 +250,7 @@ class TrainStep:
                  weight_decay: float = 0.01, max_grad_norm: float | None = None,
                  seed: int = 0, init_scale: float = 2.0 ** 16,
                  growth_interval: int = 2000, device: int = 0,
-                 fused_attention: bool = True, tune_gemms: bool = False,
+                 fused_attention: bool | str = True, tune_gemms: bool = False,
                  fused_epilogues: bool | str = False,
                  cuda_graphs: bool | None = None,
                  cutlass_ffn: bool | None = None,
@@ -260,7 +315,9 @@ class TrainStep:
         self.weight_decay = float(weight_decay)
         self.max_grad_norm = max_grad_norm
         self.growth_interval = growth_interval
-        self.fused_attention = bool(fused_attention)
+        if fused_attention not in (True, False, "flash"):
+            raise ValueError("fused_attention must be True, False or 'flash'")
+        self.fused_attention = fused_attention
         if fused_epilogues is True:
             fused_epilogues = "drelu_wgrad"
         if fused_epilogues not in (False, None) + FFN_EPILOGUES:
@@ -425,17 +482,30 @@ class TrainStep:
         self.k_softmax, self.k_softmax_bwd, self.k_attn = {}, {}, {}
         for lq, lk, causal in {(self.S, self.S, 0), (self.T, self.T, 1),
                                (self.T, self.S, 0)}:
-            fused = self._fused_attention_plan(lq, lk)
-            if fused is not None:
-                fwd_smem, bwd_smem = fused
-                defs = dict(ATT=1, AQ=lq, AK=lk, AQP=_pad16(lq), AKP=_pad16(lk),
-                            DK=self.dk, CAUSAL=causal, NW=_ATT_WARPS,
-                            NWB=_ATT_BWD_WARPS, QREG=_ATT_QREG)
+            kind = self._fused_attention_plan(lq, lk)
+            base = dict(ATT=1, AQ=lq, AK=lk, AQP=_pad16(lq), AKP=_pad16(lk),
+                        DK=self.dk, CAUSAL=causal)
+            if kind == "whole":
+                fwd_smem, bwd_smem, _ = attn_smem(lq, lk, self.dk)
+                defs = dict(base, NW=_ATT_WARPS, NWB=_ATT_BWD_WARPS, QREG=_ATT_QREG)
                 kf = self._kernel("attn_fwd", **defs)
                 kb = self._kernel("attn_bwd", **defs)
                 kf.set_max_dynamic_shared(fwd_smem)
                 kb.set_max_dynamic_shared(bwd_smem)
-                self.k_attn[lq, lk, causal] = (kf, kb, fwd_smem, bwd_smem)
+                self.k_attn[lq, lk, causal] = _AttnKernels(
+                    "whole", kf, kb, fwd_smem, bwd_smem)
+            elif kind == "flash":
+                fcfg = flash_config(self.dk)
+                fwd_smem, kv_smem, _ = flash_smem(self.dk, fcfg)
+                defs = dict(base, FLASH=1, **fcfg)
+                kf = self._kernel("flash_fwd", **defs)
+                kq = self._kernel("flash_bwd_q", **defs)
+                kkv = self._kernel("flash_bwd_kv", **defs)
+                kf.set_max_dynamic_shared(fwd_smem)
+                kq.set_max_dynamic_shared(fwd_smem)
+                kkv.set_max_dynamic_shared(kv_smem)
+                self.k_attn[lq, lk, causal] = _AttnKernels(
+                    "flash", kf, kq, fwd_smem, fwd_smem, kkv, kv_smem, fcfg)
             else:
                 self.k_softmax[lk, causal] = self._kernel(
                     "softmax_fwd", LK=lk, CAUSAL=causal)
@@ -455,14 +525,22 @@ class TrainStep:
         self.k_adamw = self._kernel("adamw")
 
     def _fused_attention_plan(self, lq, lk):
-        """(forward, backward) dynamic shared bytes of the fused attention
-        kernels for this shape, or None if they don't apply."""
-        if not (self.fused_attention and self.half and self.dk % 8 == 0):
+        """Which fused attention kernels this shape uses: "whole" (the
+        whole sequence fits in shared memory), "flash" (streamed tiles), or
+        None (the unfused cuBLAS + softmax path)."""
+        dk = self.dk
+        if not (self.fused_attention and self.half and dk % 8 == 0
+                and dk // 8 <= 32 and (dk // 8) & (dk // 8 - 1) == 0):
             return None
-        fwd, bwd, static = attn_smem(lq, lk, self.dk)
-        if bwd + static > _SMEM_LIMIT:
+        fwd, bwd, static = attn_smem(lq, lk, dk)
+        if self.fused_attention != "flash" and bwd + static <= _SMEM_LIMIT:
+            return "whole"
+        if dk % 16:
             return None
-        return fwd, bwd
+        f_fwd, f_kv, f_static = flash_smem(dk, flash_config(dk))
+        if max(f_fwd, f_kv) + f_static > _SMEM_LIMIT:
+            return None
+        return "flash"
 
     def _attn(self, sub, st):
         """Fused kernels for this attention sublayer, or None."""
@@ -844,11 +922,16 @@ class TrainStep:
             drv.gemm(h, W[f"{pre}.w_q.weight"], sub.bufs["q"])
             drv.gemm(self.enc.h[-1], W[f"{pre}.w_kv.weight"], sub.bufs["kv"])
             kid = self.src_ids
-        kf, _, fwd_smem, _ = fused
-        kf(self.B * self.H, _ATT_WARPS * 32, *self._qkv_parts(sub), kid,
-           sub.bufs["ctx"], d, sub.bufs["lse"], self.H, self.cfg.pad_id,
-           self._seed(sub.inner_seed), self._p_attn, 1.0 / math.sqrt(self.dk),
-           shared_mem=fwd_smem)
+        BH = self.B * self.H
+        if fused.kind == "flash":
+            nwf = fused.cfg["NWF"]
+            grid, threads = (-(-st.L // (16 * nwf)), BH), 32 * nwf
+        else:
+            grid, threads = BH, _ATT_WARPS * 32
+        fused.fwd(grid, threads, *self._qkv_parts(sub), kid,
+                  sub.bufs["ctx"], d, sub.bufs["lse"], self.H, self.cfg.pad_id,
+                  self._seed(sub.inner_seed), self._p_attn, 1.0 / math.sqrt(self.dk),
+                  shared_mem=fused.fwd_smem)
         drv.gemm(sub.bufs["ctx"], W[f"{pre}.w_o.weight"], y)
         return y
 
@@ -876,11 +959,26 @@ class TrainStep:
         for buf, stride, off in outs:
             out_args += [drv.ptr(buf, off), stride]
         bias_args = [drv.ptr(b, off) if b is not None else None for b, off in gbias]
-        _, kb, _, bwd_smem = fused
-        kb(self.B * self.H, _ATT_BWD_WARPS * 32, *self._qkv_parts(sub), kid,
-           ctx, d, g_ctx, d, sub.bufs["lse"], *out_args, *bias_args,
-           self.H, self.cfg.pad_id, self._seed(sub.inner_seed), self._p_attn,
-           1.0 / math.sqrt(self.dk), shared_mem=bwd_smem)
+        BH, alpha = self.B * self.H, 1.0 / math.sqrt(self.dk)
+        seed = self._seed(sub.inner_seed)
+        qkv = self._qkv_parts(sub)
+        if fused.kind == "flash":
+            nwf, nwk = fused.cfg["NWF"], fused.cfg["NWK"]
+            lk = self.S if sub.kind == "cross" else st.L
+            D = self._buf("attn.D", (BH * max(self.S, self.T),), np.float32)
+            fused.bwd((-(-st.L // (16 * nwf)), BH), 32 * nwf, *qkv, kid,
+                      ctx, d, g_ctx, d, sub.bufs["lse"], *out_args[:2], bias_args[0],
+                      D, self.H, self.cfg.pad_id, seed, self._p_attn, alpha,
+                      shared_mem=fused.bwd_smem)
+            fused.bwd_kv((-(-lk // (16 * nwk)), BH), 32 * nwk, *qkv, kid,
+                         g_ctx, d, sub.bufs["lse"], D, *out_args[2:], *bias_args[1:],
+                         self.H, self.cfg.pad_id, seed, self._p_attn, alpha,
+                         shared_mem=fused.kv_smem)
+        else:
+            fused.bwd(BH, _ATT_BWD_WARPS * 32, *qkv, kid,
+                      ctx, d, g_ctx, d, sub.bufs["lse"], *out_args, *bias_args,
+                      self.H, self.cfg.pad_id, seed, self._p_attn, alpha,
+                      shared_mem=fused.bwd_smem)
         if sub.kind == "self":
             drv.gemm(h, g_qkv, G[f"{pre}.w_qkv.weight"], trans_a=True, beta=1.0)
             drv.gemm(g_qkv, W[f"{pre}.w_qkv.weight"], g_h, trans_b=True)
