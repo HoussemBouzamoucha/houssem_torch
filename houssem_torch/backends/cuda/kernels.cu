@@ -2115,6 +2115,32 @@ extern "C" __global__ void sum_squares(const float4* __restrict__ g, int n4,
     if (threadIdx.x == 0) atomicAdd(out, acc);
 }
 
+// Data-parallel gradient exchange in fp16 (half the bytes of fp32):
+// h = half(g * s) before the all-reduce, g = float(h) * s after it.
+// Overflow becomes inf, which step_prepare then skips like any other.
+extern "C" __global__ void grad_to_half(const float4* __restrict__ g,
+                                        uint2* __restrict__ h, int n4, float s) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4;
+         i += gridDim.x * blockDim.x) {
+        float4 v = g[i];
+        __half2 a = __floats2half2_rn(v.x * s, v.y * s);
+        __half2 b = __floats2half2_rn(v.z * s, v.w * s);
+        h[i] = make_uint2(*reinterpret_cast<unsigned*>(&a),
+                          *reinterpret_cast<unsigned*>(&b));
+    }
+}
+
+extern "C" __global__ void grad_from_half(const uint2* __restrict__ h,
+                                          float4* __restrict__ g, int n4, float s) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4;
+         i += gridDim.x * blockDim.x) {
+        uint2 u = h[i];
+        float2 a = __half22float2(*reinterpret_cast<__half2*>(&u.x));
+        float2 b = __half22float2(*reinterpret_cast<__half2*>(&u.y));
+        g[i] = make_float4(a.x * s, a.y * s, b.x * s, b.y * s);
+    }
+}
+
 // One thread. Decides this step's gradient coefficient, whether to skip
 // (non-finite gradients), the bias corrections, and the next loss scale.
 extern "C" __global__ void step_prepare(float* s, float b1, float b2,
