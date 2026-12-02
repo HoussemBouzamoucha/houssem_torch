@@ -122,6 +122,41 @@ def flash_atomic_smem(dk, cfg):
     return dyn, static
 
 
+def attention_path(lq, lk, dk, half=True, fused_attention=True):
+    """Which attention kernels a (queries, keys) shape with head size dk
+    runs on: "whole" (fused, the whole sequence in shared memory), "flash"
+    (fused, streamed key tiles, any length), or None (the unfused cuBLAS +
+    softmax path, which stores L x L probabilities). The fused kernels need
+    fp16 and dk a power of two from 8 to 256; flash also dk divisible by 16
+    and its tiles in shared memory (dk <= 128)."""
+    if not (fused_attention and half and dk % 8 == 0
+            and dk // 8 <= 32 and (dk // 8) & (dk // 8 - 1) == 0):
+        return None
+    _, bwd, static = attn_smem(lq, lk, dk)
+    if fused_attention != "flash" and bwd + static <= _SMEM_LIMIT:
+        return "whole"
+    if dk % 16:
+        return None
+    f_fwd, f_kv, f_static = flash_smem(dk, flash_config(dk))
+    if max(f_fwd, f_kv) + f_static > _SMEM_LIMIT:
+        return None
+    return "flash"
+
+
+def ce_register_resident(vocab_size, half=True):
+    """True if the cross-entropy runs as the register-resident one-pass
+    kernel (a logits row fits in one block's registers, up to ~32k classes),
+    False for the generic kernel."""
+    vw = _vec_width(vocab_size, half)
+    return -(-vocab_size // (_CE_THREADS * vw)) * vw <= 64
+
+
+def ffn_vec_width(d_ff, half=True):
+    """Elements per thread access in the FFN kernels; d_ff // it must be at
+    most 1024 (one block per row)."""
+    return _vec_width(d_ff, half)
+
+
 @dataclass
 class _AttnKernels:
     """Fused attention kernels of one (queries, keys, causal) shape.
@@ -455,7 +490,7 @@ class TrainStep:
         cfg, d, half = self.cfg, self.d, self.half
         self.ln_warps = max(1, min(8, 6144 // d))
         vw = _vec_width(d // 32, half)
-        evw = _vec_width(cfg.d_ff, half)
+        evw = ffn_vec_width(cfg.d_ff, half)
         if cfg.d_ff // evw > 1024:
             raise ValueError(f"d_ff {cfg.d_ff} too wide for the FFN kernels")
         act = {"relu": 0, "gelu": 1}[cfg.activation]
@@ -514,7 +549,7 @@ class TrainStep:
                     "softmax_bwd", LK=lk, CAUSAL=causal)
         V = cfg.vocab_size
         ce_vw = _vec_width(V, half)
-        if -(-V // (_CE_THREADS * ce_vw)) * ce_vw <= 64:
+        if ce_register_resident(V, half):
             self.k_ce_reg = self._kernel("cross_entropy_reg", CE_V=V,
                                          CE_T=_CE_THREADS, CE_VW=ce_vw)
         else:
@@ -527,22 +562,8 @@ class TrainStep:
         self.k_adamw = self._kernel("adamw")
 
     def _fused_attention_plan(self, lq, lk):
-        """Which fused attention kernels this shape uses: "whole" (the
-        whole sequence fits in shared memory), "flash" (streamed tiles), or
-        None (the unfused cuBLAS + softmax path)."""
-        dk = self.dk
-        if not (self.fused_attention and self.half and dk % 8 == 0
-                and dk // 8 <= 32 and (dk // 8) & (dk // 8 - 1) == 0):
-            return None
-        fwd, bwd, static = attn_smem(lq, lk, dk)
-        if self.fused_attention != "flash" and bwd + static <= _SMEM_LIMIT:
-            return "whole"
-        if dk % 16:
-            return None
-        f_fwd, f_kv, f_static = flash_smem(dk, flash_config(dk))
-        if max(f_fwd, f_kv) + f_static > _SMEM_LIMIT:
-            return None
-        return "flash"
+        """See `attention_path`."""
+        return attention_path(lq, lk, self.dk, self.half, self.fused_attention)
 
     def _attn(self, sub, st):
         """Fused kernels for this attention sublayer, or None."""
@@ -1351,9 +1372,94 @@ class TrainStep:
 
     def state_dict(self) -> dict:
         """{name: fp32 master weights}, loadable into the CPU Transformer."""
-        flat = self.master.numpy()
+        return self._split_flat(self.master.numpy())
+
+    def load_state_dict(self, weights: dict) -> None:
+        """Overwrite the weights with {name: array} (e.g. a CPU
+        Transformer's state_dict or `state_dict()` of an earlier run).
+        The optimizer state (AdamW moments, step count, loss scale) is left
+        as it is; to resume a run use a checkpoint
+        (houssem_torch.backends.cuda.engine.save / load)."""
+        self._check_names(weights, "weights")
+        drv.synchronize()
+        self.master.copy_from(self._flat(weights))
+        if self.work is not self.master:
+            self.work.copy_from(self.master.numpy().astype(self.dtype))
+        drv.synchronize()
+
+    def _check_names(self, arrays, what):
+        missing = sorted(set(self.names) - set(arrays))
+        extra = sorted(set(arrays) - set(self.names))
+        if missing or extra:
+            raise ValueError(f"{what} do not match this model: missing "
+                             f"{missing[:5]}, unexpected {extra[:5]}")
+        for k in self.names:
+            if tuple(np.shape(arrays[k])) != tuple(self.shapes[k]):
+                raise ValueError(f"{what}: {k} has shape "
+                                 f"{tuple(np.shape(arrays[k]))}, the model "
+                                 f"needs {tuple(self.shapes[k])}")
+
+    def _flat(self, arrays):
+        """{name: array} -> one flat fp32 host buffer in this step's layout
+        (alignment padding zero)."""
+        host = np.zeros(self.n_params, np.float32)
+        for k in self.names:
+            o = self.offsets[k]
+            a = np.asarray(arrays[k], np.float32).reshape(-1)
+            host[o:o + a.size] = a
+        return host
+
+    def _split_flat(self, flat):
         return {k: flat[self.offsets[k]:self.offsets[k] + int(np.prod(s))]
                 .reshape(s).copy() for k, s in self.shapes.items()}
+
+    def engine_state(self) -> tuple[dict, dict]:
+        """Everything training needs to continue exactly: ({"weights",
+        "adam_m", "adam_v"}: {name: fp32 array}, {"scalars": [...] (loss
+        scale, step count, bias corrections, good steps), "rng": dropout
+        random state, "precision"}). Waits for the GPU. Used by
+        engine.save; the gradients are not part of it (every step starts
+        them from zero)."""
+        drv.synchronize()
+        arrays = {"weights": self._split_flat(self.master.numpy()),
+                  "adam_m": self._split_flat(self.m.numpy()),
+                  "adam_v": self._split_flat(self.v.numpy())}
+        meta = {"scalars": [float(x) for x in self.scalars.numpy()],
+                "rng": self._rng.bit_generator.state,
+                "precision": self.precision}
+        return arrays, meta
+
+    def load_engine_state(self, arrays: dict, meta: dict) -> None:
+        """Restore `engine_state()` output (also into a step of other batch
+        shapes or engine options: only the model must match). In data
+        parallel each rank then derives its own dropout stream from the
+        saved one, as `data_parallel` does."""
+        for part in ("weights", "adam_m", "adam_v"):
+            self._check_names(arrays[part], f"checkpoint {part}")
+        drv.synchronize()
+        self.master.copy_from(self._flat(arrays["weights"]))
+        if self.work is not self.master:
+            self.work.copy_from(self.master.numpy().astype(self.dtype))
+        self.m.copy_from(self._flat(arrays["adam_m"]))
+        self.v.copy_from(self._flat(arrays["adam_v"]))
+        self.grad.fill_(0)
+        s = np.asarray(meta["scalars"], np.float32)
+        if s.shape != (_N_SCALARS,):
+            raise ValueError(f"checkpoint scalars have shape {s.shape}, "
+                             f"expected ({_N_SCALARS},)")
+        s = s.copy()
+        if not self.half:
+            s[0], s[8] = 1.0, 0.0             # no loss scaling in fp32
+        elif meta.get("precision") != "fp16":
+            s[0], s[8] = self._options["init_scale"], 0.0
+        self.scalars.copy_from(s)
+        # In place: with_shape steps share this generator object.
+        self._rng.bit_generator.state = meta["rng"]
+        if self._dp is not None:
+            base = int(self._rng.integers(0, 2 ** 63))
+            self._rng.bit_generator.state = np.random.default_rng(
+                [base, self._dp.rank]).bit_generator.state
+        drv.synchronize()
 
     def memory_bytes(self) -> int:
         """Device memory held by this step's buffers."""
@@ -1523,6 +1629,15 @@ class BucketedTrainStep:
 
     def state_dict(self) -> dict:
         return self.main.state_dict()
+
+    def load_state_dict(self, weights: dict) -> None:
+        self.main.load_state_dict(weights)
+
+    def engine_state(self) -> tuple[dict, dict]:
+        return self.main.engine_state()
+
+    def load_engine_state(self, arrays: dict, meta: dict) -> None:
+        self.main.load_engine_state(arrays, meta)
 
     def memory_bytes(self) -> int:
         return self.main.memory_bytes()

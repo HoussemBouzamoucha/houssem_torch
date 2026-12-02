@@ -15,4 +15,8 @@ reference; set `HOUSSEM_TORCH_NUMBA=0` to use it everywhere. See
 [benchmarks/cpu_vs_torch_report.md](benchmarks/cpu_vs_torch_report.md) for
 timings against PyTorch.
 
+See [The engine contract](docs/engine_contract.md) for driving the GPU
+engine from your own project: one JSON file fixes the shapes, and
+checkpoints save and resume the whole training state.
+
 Internal design notes and planning documents live in [docs/dev/](docs/dev/).
