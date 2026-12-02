@@ -244,3 +244,44 @@ def test_data_parallel_resume(tmp_path):
     r0, r1 = distributed.launch(dp_resume_worker, c, path, "second", nprocs=2)
     assert np.array_equal(r0["master"], r1["master"])   # ranks stay identical
     assert r0["stats"]["steps"] == r1["stats"]["steps"] == 4
+
+
+def test_export_and_load_final_model(tmp_path):
+    c = contract()
+    step = engine.build(c)
+    train(step, range(4))
+    want = step.state_dict()
+    for dtype in ("fp32", "fp16"):
+        path = tmp_path / f"model_{dtype}.npz"
+        engine.export(step, path, dtype=dtype, extra={"note": dtype})
+        m = engine.read_model(path)
+        assert m["contract"] == c and m["extra"] == {"note": dtype}
+        for k in want:
+            if dtype == "fp32":
+                np.testing.assert_array_equal(m["weights"][k], want[k])
+            else:
+                np.testing.assert_array_equal(
+                    m["weights"][k], want[k].astype(np.float16).astype(np.float32))
+    ck = tmp_path / "ck.npz"
+    engine.save(step, ck)
+    assert (tmp_path / "model_fp16.npz").stat().st_size < ck.stat().st_size / 4
+    # An fp16 export evaluates like the engine it came from (the fp16
+    # engine computes with these very weights).
+    m = engine.read_model(tmp_path / "model_fp16.npz")
+    again = engine.build(m["contract"], weights=m["weights"])
+    b = batch(50)
+    assert again.evaluate(*b) == pytest.approx(step.evaluate(*b), rel=1e-3)
+    model = engine.cpu_model(tmp_path / "model_fp32.npz")
+    for k, v in model.state_dict().items():
+        np.testing.assert_array_equal(v, want[k])
+
+
+def test_save_keep_last(tmp_path):
+    step = engine.build(contract())
+    for i in range(1, 6):
+        train(step, [i])
+        engine.save(step, tmp_path / f"ckpt_step{i}.npz", extra={"step": i},
+                    keep_last=2)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["ckpt_step4.npz",
+                                                          "ckpt_step5.npz"]
+    assert engine.read_checkpoint(tmp_path / "ckpt_step5.npz")["extra"] == {"step": 5}
