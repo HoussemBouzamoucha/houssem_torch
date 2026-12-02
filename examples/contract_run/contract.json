@@ -1,0 +1,29 @@
+{
+  "format": "houssem_torch.contract",
+  "version": 1,
+  "model": {
+    "vocab_size": 32,
+    "d_model": 128,
+    "n_heads": 2,
+    "d_ff": 512,
+    "n_encoder_layers": 2,
+    "n_decoder_layers": 2,
+    "dropout": 0.1,
+    "max_len": 32,
+    "activation": "relu",
+    "label_smoothing": 0.1,
+    "pad_id": 0,
+    "bos_id": 1,
+    "eos_id": 2
+  },
+  "batches": [[64, 12, 12], [64, 24, 24]],
+  "precision": "fp16",
+  "optimizer": {
+    "betas": [0.9, 0.98],
+    "eps": 1e-9,
+    "weight_decay": 0.01,
+    "max_grad_norm": 1.0
+  },
+  "loss_scale": {"init": 65536, "growth_interval": 2000},
+  "seed": 0
+}
