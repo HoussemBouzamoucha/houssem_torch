@@ -204,8 +204,14 @@ def main():
         json.dump({"phase2": losses}, open(out / "losses_phase2.json", "w"),
                   indent=1)
         ck2 = out / f"ckpt_step{TOTAL}.npz"
-        engine.save(step, ck2, extra={"next_step": TOTAL + 1, "accuracy": acc})
+        engine.save(step, ck2, extra={"next_step": TOTAL + 1, "accuracy": acc},
+                    keep_last=2)
         log(f"saved {ck2}")
+        final = out / "final_model.npz"
+        engine.export(step, final, extra={"accuracy": acc, "steps": TOTAL})
+        log(f"exported {final} ({final.stat().st_size / 2**20:.1f} MiB, "
+            f"weights + contract) vs checkpoint "
+            f"{ck2.stat().st_size / 2**20:.1f} MiB")
     log_file.close()
     archive = zip_folder(out)
     print(f"zipped {out} -> {archive} ({archive.stat().st_size / 2**20:.1f} MiB)")

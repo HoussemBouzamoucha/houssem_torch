@@ -51,10 +51,15 @@ for i, (src, tgt_in, tgt_out) in enumerate(batches):   # int arrays
     step(src, tgt_in, tgt_out, lr=schedule(i))
     if i % 1000 == 0:
         print(step.stats())           # loss, grad_norm, loss_scale, steps
-        engine.save(step, "ckpt.npz", extra={"step": i})
+        engine.save(step, f"ckpt_step{i}.npz", extra={"step": i},
+                    keep_last=3)      # delete all but the newest 3
 
 # later, in a new process:
-step, extra = engine.resume("ckpt.npz")
+step, extra = engine.resume("ckpt_step5000.npz")
+
+# when training is done: the model alone, for decoding or sharing
+engine.export(step, "final_model.npz")            # fp16, weights + contract
+model = engine.cpu_model("final_model.npz")       # CPU Transformer, no GPU
 ```
 
 * `engine.build(contract, weights=...)` starts from your weights
@@ -65,6 +70,22 @@ step, extra = engine.resume("ckpt.npz")
   another precision or other engine options. The model must stay the same,
   except for training-only settings (`dropout`, `ffn_dropout`,
   `label_smoothing`, `label_smoothing_mode`).
+
+## Checkpoints and final model files
+
+| | `engine.save` (checkpoint) | `engine.export` (final model) |
+|---|---|---|
+| for | resuming training | decoding, sharing, fine-tuning from |
+| holds | weights, AdamW moments, step and loss-scale counters, dropout state, contract, `extra` | weights (fp16 by default, or fp32) and contract, `extra` |
+| size | about 12 bytes per parameter | 2 bytes per parameter (fp16) |
+| read with | `engine.resume` / `engine.load` | `engine.read_model`, `engine.cpu_model`, or `engine.build(contract, weights=...)` |
+
+`keep_last=k` on `save` keeps only the newest `k` checkpoints of a series.
+A series is the files in the same folder named the same except for the
+last number (`ckpt_step1000.npz`, `ckpt_step2000.npz`, ...), and newest
+means the highest number. It only ever deletes houssem_torch checkpoints of
+that series. Both kinds of file are written atomically. Copying them off
+the machine (a download link, cloud storage) is up to your project.
 
 ## What a checkpoint holds
 

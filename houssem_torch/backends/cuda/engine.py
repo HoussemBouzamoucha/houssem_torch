@@ -10,11 +10,15 @@ drives the engine with it:
     for i, (src, tgt_in, tgt_out) in enumerate(batches):
         step(src, tgt_in, tgt_out, lr=schedule(i))
         if i % 1000 == 0:
-            engine.save(step, "ckpt.npz", extra={"step": i})
+            engine.save(step, f"ckpt_step{i}.npz", extra={"step": i},
+                        keep_last=3)
 
     # a new process / session:
-    step, extra = engine.resume("ckpt.npz")    # same engine, same state
+    step, extra = engine.resume("ckpt_step5000.npz")  # same engine, state
     start = extra["step"] + 1
+
+    # training done: the model alone (weights + contract, fp16)
+    engine.export(step, "final_model.npz")
 
 A checkpoint holds everything the next step depends on: fp32 master
 weights, AdamW moments, the step count and bias corrections, the loss
@@ -35,6 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -46,6 +51,8 @@ from houssem_torch.backends.cuda.train_step import (attention_path,
 
 CHECKPOINT_FORMAT = "houssem_torch.checkpoint"
 CHECKPOINT_VERSION = 1
+MODEL_FORMAT = "houssem_torch.model"
+MODEL_VERSION = 1
 _PARTS = ("weights", "adam_m", "adam_v")
 # Model settings that change how training behaves but not what the
 # parameters mean: a checkpoint may be resumed with other values.
@@ -224,10 +231,82 @@ def contract_of(step) -> Contract:
 # Checkpoints
 # ---------------------------------------------------------------------------
 
-def save(step, path, extra=None) -> None:
+def _write_npz(path, arrays) -> None:
+    """np.savez to `path`, atomically (a temporary file, then a rename)."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        np.savez(f, **arrays)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _header(path) -> dict | None:
+    """The JSON header of a houssem_torch .npz file, None if it has none."""
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            if "header" not in z.files:
+                return None
+            return json.loads(str(z["header"]))
+    except (OSError, ValueError):
+        return None
+
+
+def _numbered(path):
+    """(regex matching path's name with its last number free, that number),
+    e.g. run2_step1000.npz matches run2_step<n>.npz; None if no number."""
+    name = Path(path).name
+    stem_end = len(name) - len(Path(name).suffix)
+    digits = list(re.finditer(r"\d+", name[:stem_end]))
+    if not digits:
+        return None, None
+    d = digits[-1]
+    pattern = (re.escape(name[:d.start()]) + r"(\d+)"
+               + re.escape(name[d.end():]) + "$")
+    return re.compile(pattern), int(d.group())
+
+
+def _rotate(path, keep_last: int) -> list:
+    """Delete the older checkpoints of `path`'s series, keeping the
+    `keep_last` highest-numbered ones (path included). A series is the
+    files in path's folder named like path up to its numbers
+    (ckpt_step1000.npz, ckpt_step2000.npz, ...) that are houssem_torch
+    checkpoints; nothing else is touched. Returns the deleted paths."""
+    path = Path(path)
+    pattern, _ = _numbered(path)
+    series = []
+    for f in path.parent.iterdir():
+        m = pattern.match(f.name) if f.is_file() else None
+        if m is None:
+            continue
+        h = _header(f) if f != path else {"format": CHECKPOINT_FORMAT}
+        if h is not None and h.get("format") == CHECKPOINT_FORMAT:
+            series.append((int(m.group(1)), f))
+    series.sort()
+    doomed = [f for _, f in series[:-keep_last]] if keep_last else []
+    doomed = [f for f in doomed if f != path]
+    for f in doomed:
+        f.unlink()
+    return doomed
+
+
+def save(step, path, extra=None, *, keep_last: int | None = None) -> None:
     """Write the step's whole training state (see the module docstring) to
     `path` (.npz), atomically. `extra`: any JSON value of the caller's
-    (e.g. {"step": i, "epoch": e}), returned by `load` / `resume`."""
+    (e.g. {"step": i, "epoch": e}), returned by `load` / `resume`.
+
+    keep_last: after writing, delete older checkpoints of the same series
+    so that only the newest `keep_last` remain. The file name must carry
+    a number (e.g. f"ckpt_step{i}.npz"); the series is the files in its
+    folder named the same except for that (last) number, newest = highest
+    number. Only houssem_torch checkpoints are ever deleted."""
+    if keep_last is not None:
+        if int(keep_last) < 1:
+            raise ValueError("keep_last must be at least 1")
+        if _numbered(path)[0] is None:
+            raise ValueError(f"keep_last needs a numbered checkpoint path "
+                             f"(e.g. ckpt_step{{i}}.npz), got {Path(path).name}")
     arrays, meta = step.engine_state()
     header = {"format": CHECKPOINT_FORMAT, "version": CHECKPOINT_VERSION,
               "contract": contract_of(step).to_dict(),
@@ -236,13 +315,73 @@ def save(step, path, extra=None) -> None:
     for part in _PARTS:
         for name, a in arrays[part].items():
             out[f"{part}/{name}"] = a
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "wb") as f:
-        np.savez(f, **out)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    _write_npz(path, out)
+    if keep_last is not None:
+        _rotate(path, int(keep_last))
+
+
+# ---------------------------------------------------------------------------
+# Final model files: weights + contract, no optimizer state
+# ---------------------------------------------------------------------------
+
+def export(step, path, dtype: str = "fp16", extra=None) -> None:
+    """Write the trained model alone to `path` (.npz), atomically: the
+    weights and the contract, without the optimizer state a checkpoint
+    carries (an fp16 export is ~1/6 of a checkpoint). Load it with
+    `read_model` / `cpu_model`, or train / decode on with
+    build(read_model(path)["contract"], weights=read_model(path)["weights"]).
+
+    dtype: "fp16" (half the size; the weights the fp16 engine computes
+           with) or "fp32" (the exact master weights).
+    extra: any JSON value of the caller's (e.g. {"bleu": 27.1})."""
+    if dtype not in ("fp16", "fp32"):
+        raise ValueError(f"dtype must be 'fp16' or 'fp32', got {dtype!r}")
+    weights = step.state_dict()
+    if dtype == "fp16":
+        big = [k for k, w in weights.items()
+               if np.abs(w).max(initial=0.0) > np.finfo(np.float16).max]
+        if big:
+            raise ValueError(f"weights too large for fp16 in {big[:3]}: "
+                             f"export with dtype='fp32'")
+    np_dtype = np.float16 if dtype == "fp16" else np.float32
+    header = {"format": MODEL_FORMAT, "version": MODEL_VERSION,
+              "contract": contract_of(step).to_dict(), "dtype": dtype,
+              "extra": extra}
+    out = {"header": np.array(json.dumps(header))}
+    for name, w in weights.items():
+        out[f"weights/{name}"] = w.astype(np_dtype)
+    _write_npz(path, out)
+
+
+def read_model(path) -> dict:
+    """{"contract": Contract, "weights": {name: fp32 array}, "extra"} from
+    an `export` file, or the weights of a checkpoint. Needs no GPU."""
+    h = _header(path)
+    fmt = h.get("format") if h else None
+    if fmt == CHECKPOINT_FORMAT:
+        ck = read_checkpoint(path)
+        return {"contract": ck["contract"], "weights": ck["weights"],
+                "extra": ck["extra"]}
+    if fmt != MODEL_FORMAT:
+        raise ValueError(f"{path} is not a houssem_torch model or checkpoint")
+    if h.get("version") != MODEL_VERSION:
+        raise ValueError(f"model file version {h.get('version')} is not "
+                         f"supported (reads {MODEL_VERSION})")
+    with np.load(path, allow_pickle=False) as z:
+        weights = {k.partition("/")[2]: z[k].astype(np.float32)
+                   for k in z.files if k.startswith("weights/")}
+    return {"contract": Contract.from_dict(h["contract"]), "weights": weights,
+            "extra": h["extra"]}
+
+
+def cpu_model(path):
+    """The CPU Transformer of an `export` file (or a checkpoint), with its
+    weights loaded, e.g. for decoding on a machine without a GPU."""
+    from houssem_torch.models import Transformer
+    m = read_model(path)
+    model = Transformer(m["contract"].model)
+    model.load_state_dict(m["weights"])
+    return model
 
 
 def read_checkpoint(path) -> dict:

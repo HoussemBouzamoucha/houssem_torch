@@ -138,3 +138,78 @@ def test_read_checkpoint_without_gpu(tmp_path):
     np.savez(bad, x=np.zeros(1))
     with pytest.raises(ValueError, match="not a houssem_torch checkpoint"):
         engine.read_checkpoint(bad)
+
+
+# ---------------------------------------------------------------------------
+# keep_last rotation and final model files (no GPU)
+# ---------------------------------------------------------------------------
+
+def fake_checkpoint(path, step=0):
+    header = {"format": engine.CHECKPOINT_FORMAT,
+              "version": engine.CHECKPOINT_VERSION,
+              "contract": Contract.from_dict(contract_dict()).to_dict(),
+              "engine": {}, "extra": {"step": step}}
+    np.savez(path, header=np.array(json.dumps(header)))
+
+
+def test_rotate_keeps_the_newest_of_the_series_only(tmp_path):
+    for i in (100, 200, 1000, 300):
+        fake_checkpoint(tmp_path / f"ckpt_step{i}.npz", i)
+    fake_checkpoint(tmp_path / "other_step50.npz")      # another series
+    fake_checkpoint(tmp_path / "run2_ckpt_step10.npz")  # another series
+    (tmp_path / "ckpt_step7.npz").write_bytes(b"not a checkpoint")
+    np.savez(tmp_path / "ckpt_step8.npz", x=np.zeros(1))  # npz, no header
+    deleted = engine._rotate(tmp_path / "ckpt_step1000.npz", 2)
+    assert sorted(f.name for f in deleted) == ["ckpt_step100.npz",
+                                               "ckpt_step200.npz"]
+    left = sorted(f.name for f in tmp_path.iterdir())
+    assert left == ["ckpt_step1000.npz", "ckpt_step300.npz", "ckpt_step7.npz",
+                    "ckpt_step8.npz", "other_step50.npz",
+                    "run2_ckpt_step10.npz"]
+
+
+def test_rotate_never_deletes_the_new_file(tmp_path):
+    # Saving an older-numbered checkpoint into a newer series keeps it.
+    for i in (500, 600):
+        fake_checkpoint(tmp_path / f"c{i}.npz")
+    fake_checkpoint(tmp_path / "c100.npz")
+    engine._rotate(tmp_path / "c100.npz", 1)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["c100.npz", "c600.npz"]
+
+
+def test_keep_last_needs_a_numbered_name():
+    with pytest.raises(ValueError, match="numbered"):
+        engine.save(None, "final.npz", keep_last=2)
+    with pytest.raises(ValueError, match="at least 1"):
+        engine.save(None, "ckpt_1.npz", keep_last=0)
+
+
+def test_model_file_round_trip_without_gpu(tmp_path):
+    """read_model / cpu_model on an export-format file (written by hand
+    here, as export would), and read_model on a checkpoint."""
+    import houssem_torch as ht
+    from houssem_torch.models import Transformer
+    c = Contract.from_dict(contract_dict(model={
+        "vocab_size": 32, "d_model": 32, "n_heads": 2, "d_ff": 64,
+        "n_encoder_layers": 1, "n_decoder_layers": 1, "max_len": 16},
+        batches=[[4, 8, 8]]))
+    ht.manual_seed(1)
+    w = Transformer(c.model).state_dict()
+    header = {"format": engine.MODEL_FORMAT, "version": engine.MODEL_VERSION,
+              "contract": c.to_dict(), "dtype": "fp16", "extra": {"bleu": 1}}
+    path = tmp_path / "model.npz"
+    np.savez(path, header=np.array(json.dumps(header)),
+             **{f"weights/{k}": v.astype(np.float16) for k, v in w.items()})
+    m = engine.read_model(path)
+    assert m["contract"] == c and m["extra"] == {"bleu": 1}
+    for k in w:
+        assert m["weights"][k].dtype == np.float32
+        np.testing.assert_allclose(m["weights"][k], w[k], rtol=1e-3, atol=1e-4)
+    model = engine.cpu_model(path)
+    got = model.state_dict()
+    for k in w:
+        np.testing.assert_array_equal(got[k], m["weights"][k])
+    with pytest.raises(ValueError, match="not a houssem_torch model"):
+        bad = tmp_path / "bad.npz"
+        np.savez(bad, x=np.zeros(1))
+        engine.read_model(bad)
