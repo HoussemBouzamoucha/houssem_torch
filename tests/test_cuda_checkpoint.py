@@ -118,8 +118,10 @@ def test_resume_equals_straight_run(tmp_path, precision, graphs):
 
 def test_bucketed_resume_into_new_buckets(tmp_path):
     """Save from a bucketed engine, resume with other buckets (same model):
-    only the model is bound to the checkpoint."""
-    c = contract(batches=[(B, 4, 3), (B, S, T)])
+    only the model is bound to the checkpoint. Dropout off: its masks
+    depend on positions, so the same batch on another bucket width draws
+    other masks."""
+    c = contract(batches=[(B, 4, 3), (B, S, T)], dropout=0.0)
     a = engine.build(c)
     assert len(a.steps) == 2
     short = dict(s_used=4, t_used=3)
@@ -127,7 +129,7 @@ def test_bucketed_resume_into_new_buckets(tmp_path):
     train(a, range(2, 4))
     path = tmp_path / "ck.npz"
     engine.save(a, path)
-    c2 = contract(batches=[(B, 5, 4), (B, S, T), (6, S, T)])
+    c2 = contract(batches=[(B, 5, 4), (B, S, T), (6, S, T)], dropout=0.0)
     b, extra = engine.resume(path, contract=c2)
     assert extra is None and set(b.steps) == {(B, 5, 4), (B, S, T), (6, S, T)}
     assert b.stats()["steps"] == 4
@@ -180,7 +182,7 @@ def test_engine_runs_the_planned_kernels():
     the built engine uses exactly the kernels plan() announced (flash for
     the long bucket, whole-sequence for the short one), and trains."""
     c = contract(batches=[(2, 80, 72), (4, 16, 16)], d_model=128, n_heads=1,
-                 max_len=96)
+                 max_len=96, vocab_size=64)
     p = engine.plan(c)
     assert p.fast, str(p)
     assert p.shapes[(2, 80, 72)] == ["flash"] * 3
@@ -192,8 +194,8 @@ def test_engine_runs_the_planned_kernels():
                  st.k_attn[(shape[2], shape[2], 1)].kind,
                  st.k_attn[(shape[2], shape[1], 0)].kind]
         assert kinds == paths, shape
-    losses = train(step, range(3), rows=2, s=80, t=72)
-    losses += train(step, range(3), rows=4, s=16, t=16)
+    losses = train(step, range(3), vocab=64, rows=2, s=80, t=72)
+    losses += train(step, range(3), vocab=64, rows=4, s=16, t=16)
     assert np.all(np.isfinite(losses))
 
 
