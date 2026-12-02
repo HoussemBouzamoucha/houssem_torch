@@ -292,7 +292,8 @@ class TrainStep:
                  _shared: TrainStep | None = None,
                  _arena: drv.Arena | None = None):
         if not drv.is_available():
-            raise RuntimeError("TrainStep needs a CUDA GPU and CuPy.")
+            raise RuntimeError(f"TrainStep needs a CUDA GPU and CuPy: "
+                               f"{drv.unavailable_reason()}")
         if precision not in ("fp16", "fp32"):
             raise ValueError(f"precision must be 'fp16' or 'fp32', got {precision!r}")
         cfg = model.cfg

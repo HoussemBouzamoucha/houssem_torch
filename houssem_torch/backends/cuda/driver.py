@@ -62,6 +62,17 @@ def is_available() -> bool:
         return False
 
 
+def unavailable_reason() -> str | None:
+    """Why `is_available()` is False (None when it is True)."""
+    if _cp is None:
+        return f"CuPy does not import ({_IMPORT_ERROR})"
+    try:
+        n = _rt.getDeviceCount()
+    except Exception as exc:  # noqa: BLE001  (no driver, broken install)
+        return f"CUDA runtime error: {exc}"
+    return None if n > 0 else "no CUDA GPU is visible"
+
+
 def _require() -> None:
     if _cp is None:
         raise RuntimeError(
