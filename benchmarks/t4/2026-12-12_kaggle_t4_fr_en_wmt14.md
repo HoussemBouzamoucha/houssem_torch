@@ -119,3 +119,55 @@ clipping and fp16, taking turns in chunks of 100 steps (the T4 reached its
   save), `gpu.csv` (nvidia-smi every second, both GPUs), `phases.json`,
   time-stamped logs and environment. GPU utilisation and power per engine
   from `gpu.csv` are not analysed here yet.
+
+## Will this hold for bigger models?
+
+This model is small: 7.3M parameters, about 1/9 of Transformer-base (~65M)
+and 1/30 of Transformer-big (~213M). The lead is expected to shrink as models
+grow, and the measurements so far agree.
+
+**Measured** (`2026-11-29_kaggle_t4_dmodel_sweep.md`, opus-100 fr→en, 6+6
+layers, 16k vocab, vs `torch.compile`, one T4):
+
+| d_model | parameters | houssem_torch vs `torch.compile` |
+|---:|---:|---:|
+| 256 | 15.3M | 1.47× |
+| 384 | 31.1M | 1.26× |
+| 512 | 52.5M | 1.17× |
+
+**Why (Amdahl's law).** A training step is (a) the large matrix
+multiplications, which houssem_torch and PyTorch both run through cuBLAS at
+the same speed, and (b) everything else: attention, layer norms, the loss,
+the optimizer update, kernel launches. houssem_torch wins on (b) by fusing it.
+(a) grows fastest with model width, so in a small model (b) is a large share
+of the step and the lead is big; in a large one the GEMMs dominate. At
+d_model ≥ 384 the step was already bound by the GEMMs and by the optimizer's
+memory traffic, not by what houssem_torch fuses.
+
+**Expected, not measured:**
+
+- vs `torch.compile`: ~1.1–1.2× at Transformer-base size, approaching 1.0×
+  beyond (extrapolated from the sweep).
+- vs eager PyTorch (the project's own `train.py` style): a larger lead than vs
+  `torch.compile`, since eager PyTorch leaves (b) unfused too; no measurement
+  at large sizes yet.
+- Memory: about 1/3 of PyTorch's here, 17–24% less at d256/d384 in the
+  showcase run. This saving should mostly persist; on a 16 GB T4 it can buy a
+  larger batch or a model PyTorch cannot fit.
+- Two GPUs: with more computation per step, the gradient exchange is a
+  smaller share of the step, so scaling should improve; overlapping the
+  exchange with the backward pass is not implemented yet.
+
+**Hard limits today:** head sizes that are not powers of two (48, 96) and
+head size 256 on long sequences fall back to unfused attention; the T4's
+16 GB caps the model size.
+
+**Where the lead holds:** small and medium models, long sequences (flash
+attention), memory-bound setups, fast start (0.3 s vs 24–190 s of
+compilation). For large models the gains have to come from new work:
+overlapping the GPU-to-GPU exchange with backward, a cheaper optimizer step,
+or GEMM-epilogue fusion (CUTLASS FFN measured ~1.0× on the T4).
+
+**Next measurement:** the same WMT14 comparison at Transformer-base size
+(d_model 512, 8 heads, 6+6 layers, d_ff 2048) with the existing cells and DDP
+baseline; expected roughly 1.2–1.5× vs PyTorch DDP instead of 2.74×.
